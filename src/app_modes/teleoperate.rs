@@ -6,6 +6,27 @@ use crate::ros::types;
 use ratatui::widgets::canvas::Context;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+/// The publisher of the last command, if that command moves the robot.
+static DRIVING: Mutex<Option<ros::TwistPublisher>> = Mutex::new(None);
+
+/// Stops the robot if termviz drives it. Any thread can call this, also while the UI is blocked.
+pub fn stop_robot() {
+    let publisher = DRIVING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(publisher) = publisher {
+        // The process ends after this, so nobody resends a lost message. The pauses also give the
+        // middleware time to send.
+        for _ in 0..5 {
+            ros::send_twist(&publisher, types::Twist::default());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
 
 pub struct Teleoperate {
     viewport: Rc<RefCell<Viewport>>,
@@ -69,11 +90,7 @@ impl BaseMode for Teleoperate {}
 impl Drop for Teleoperate {
     /// Stops the robot when termviz quits, also after an error or a panic.
     fn drop(&mut self) {
-        if self.is_robot_moving() {
-            self.reset();
-            // The middleware sends in the background: give it time before the process ends.
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        stop_robot();
     }
 }
 
@@ -101,6 +118,10 @@ impl Teleoperate {
             ros::send_twist(publisher, twist);
         }
         self.last_sent = Some(twist);
+        *DRIVING.lock().unwrap_or_else(PoisonError::into_inner) = self
+            .cmd_vel_pub
+            .clone()
+            .filter(|_| self.is_robot_moving());
     }
 }
 

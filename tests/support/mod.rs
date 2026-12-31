@@ -5,7 +5,9 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::path::PathBuf;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -74,6 +76,8 @@ teleop:
 pub fn classic_teleop_config_yaml() -> String {
     minimal_config_yaml()
         .replace("mode: Safe", "mode: Classic")
+        // Fast enough to fill the buffer of a frozen terminal within seconds.
+        .replace("target_framerate: 10", "target_framerate: 500")
         .replace("    {}", "    Up: w")
 }
 
@@ -161,14 +165,26 @@ pub struct ProcessGuard {
 
 impl ProcessGuard {
     pub fn spawn(mut cmd: Command) -> io::Result<Self> {
-        let child = cmd.spawn()?;
+        // `rosrun` and `ros2 run` start the node as a child, so stop the whole group.
+        let child = cmd.process_group(0).spawn()?;
         Ok(Self { child })
     }
 }
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        let group = format!("-{}", self.child.id());
+        // `roscore` needs a signal that it can handle, to stop the master and rosout.
+        let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+        let start = Instant::now();
+        while matches!(self.child.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &group])
+            .stderr(Stdio::null())
+            .status();
         let _ = self.child.wait();
     }
 }
@@ -269,6 +285,7 @@ pub struct PtyRun {
     pub child: Box<dyn portable_pty::Child + Send>,
     pub output: Arc<Mutex<String>>,
     pub writer: Box<dyn Write + Send>,
+    frozen: Arc<AtomicBool>,
 }
 
 impl PtyRun {
@@ -286,6 +303,12 @@ impl PtyRun {
     pub fn send(&mut self, s: &str) {
         let _ = self.writer.write_all(s.as_bytes());
         let _ = self.writer.flush();
+    }
+
+    /// Stops reading the terminal, as a stalled SSH session does, until termviz blocks.
+    pub fn freeze_terminal(&mut self) {
+        self.frozen.store(true, Ordering::Relaxed);
+        thread::sleep(Duration::from_secs(4));
     }
 
     pub fn send_ctrl_c(&mut self) {
@@ -345,6 +368,8 @@ where
 
     let output = Arc::new(Mutex::new(String::new()));
     let output_clone = Arc::clone(&output);
+    let frozen = Arc::new(AtomicBool::new(false));
+    let frozen_clone = frozen.clone();
 
     let mut reader = pair
         .master
@@ -353,6 +378,9 @@ where
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
+            while frozen_clone.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(20));
+            }
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -373,5 +401,6 @@ where
         child,
         output,
         writer,
+        frozen,
     })
 }

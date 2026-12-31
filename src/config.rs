@@ -444,11 +444,13 @@ key_mapping: {}
     #[test]
     fn rejects_values_that_would_crash() {
         assert_eq!(TermvizConfig::default().validate(), Ok(()));
-        let broken: [fn(&mut TermvizConfig); 6] = [
+        let broken: [fn(&mut TermvizConfig); 8] = [
             |c| c.target_framerate = 0,
             |c| c.visible_area = vec![-5.0, 5.0],
             |c| c.visible_area = vec![5.0, -5.0, -5.0, 5.0],
-            |c| c.zoom_factor = 0.0,
+            |c| c.zoom_factor = -1.0,
+            |c| c.laser_topics[0].topic = "my scan".to_string(),
+            |c| c.teleop.cmd_vel_topic = String::new(),
             |c| c.teleop.max_vel = f64::NAN,
             |c| {
                 c.key_mapping.insert("Up".to_string(), String::new());
@@ -460,19 +462,43 @@ key_mapping: {}
             assert!(config.validate().is_err(), "case {i} was accepted");
         }
     }
+
+    #[test]
+    fn accepts_unusual_values_that_work() {
+        let mut config = TermvizConfig::default();
+        config.target_framerate = 2000;
+        config.visible_area = vec![-5.0, 5.0, -5.0, 5.0, 1.0];
+        config.zoom_factor = 0.0;
+        config.laser_topics[0].topic = "/robot_1/scan".to_string();
+        assert_eq!(config.validate(), Ok(()));
+        config.zoom_factor = -0.1;
+        assert_eq!(config.validate(), Ok(()));
+    }
+}
+
+/// Both ROS versions panic later on a name that this function rejects.
+fn is_topic_name(topic: &str) -> bool {
+    // ROS 2 does not allow a digit at the start of a part, and ROS 1 does.
+    let starts_with_digit = |part: &str| part.starts_with(|c: char| c.is_ascii_digit());
+    !topic.is_empty()
+        && !topic.contains("//")
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_/~{}".contains(c))
+        && !(cfg!(feature = "ros2") && topic.split('/').any(starts_with_digit))
 }
 
 impl TermvizConfig {
     /// Rejects values that would crash termviz or make the teleoperation unsafe.
     fn validate(&self) -> Result<(), String> {
-        if !(1..=1000).contains(&self.target_framerate) {
+        if self.target_framerate < 1 {
             return Err(format!(
-                "target_framerate must be between 1 and 1000, got {}",
+                "target_framerate must be 1 or more, got {}",
                 self.target_framerate
             ));
         }
         match self.visible_area.as_slice() {
-            [x_min, x_max, y_min, y_max] if x_min < x_max && y_min < y_max => (),
+            [x_min, x_max, y_min, y_max, ..] if x_min < x_max && y_min < y_max => (),
             area => {
                 return Err(format!(
                     "visible_area must be [x_min, x_max, y_min, y_max], got {:?}",
@@ -480,9 +506,9 @@ impl TermvizConfig {
                 ))
             }
         }
-        if !(self.zoom_factor > 0.0 && self.zoom_factor.is_finite()) {
+        if !(self.zoom_factor > -1.0 && self.zoom_factor.is_finite()) {
             return Err(format!(
-                "zoom_factor must be greater than 0, got {}",
+                "zoom_factor must be greater than -1, got {}",
                 self.zoom_factor
             ));
         }
@@ -498,7 +524,25 @@ impl TermvizConfig {
         if let Some((action, _)) = self.key_mapping.iter().find(|(_, key)| key.is_empty()) {
             return Err(format!("key_mapping has no key for {action:?}"));
         }
+        if let Some(topic) = self.topics().find(|topic| !is_topic_name(topic)) {
+            return Err(format!("{topic:?} is not a valid topic name"));
+        }
         Ok(())
+    }
+
+    fn topics(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.teleop.cmd_vel_topic)
+            .chain(self.map_topics.iter().map(|t| &t.topic))
+            .chain(self.laser_topics.iter().map(|t| &t.topic))
+            .chain(self.marker_topics.iter().map(|t| &t.topic))
+            .chain(self.image_topics.iter().map(|t| &t.topic))
+            .chain(self.marker_array_topics.iter().map(|t| &t.topic))
+            .chain(self.path_topics.iter().map(|t| &t.topic))
+            .chain(self.pointcloud2_topics.iter().map(|t| &t.topic))
+            .chain(self.polygon_stamped_topics.iter().map(|t| &t.topic))
+            .chain(self.pose_array_topics.iter().map(|t| &t.topic))
+            .chain(self.pose_stamped_topics.iter().map(|t| &t.topic))
+            .chain(self.send_pose_topics.iter().map(|t| &t.topic))
     }
 }
 

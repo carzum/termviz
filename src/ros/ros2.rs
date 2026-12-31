@@ -619,6 +619,7 @@ pub fn subscribe_path(
     Ok(SubscriptionHandle { join })
 }
 
+#[derive(Clone)]
 pub struct TwistPublisher {
     inner: r2r::Publisher<r2r::geometry_msgs::msg::Twist>,
 }

@@ -18,7 +18,10 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     steps:
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
+      - run: |
+          # A tag such as `v1.0.0-rc1` is a prerelease.
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes $prerelease
 
   upload-binaries:
     needs: create-release
@@ -33,17 +36,16 @@ jobs:
         uses: ros-tooling/setup-ros@v0.7
         with:
           required-ros-distributions: humble
-      - name: Install the ROS messages
-        run: .github/install-ros-packages.sh ${{ matrix.backend }}
-      - name: Build
+      - name: Build (ROS 1)
+        if: matrix.backend == 'ros1'
+        run: docker run --rm -v "$PWD:/w" -w /w ubuntu:20.04 .github/build-ros1-release.sh
+      - name: Build (ROS 2)
+        if: matrix.backend == 'ros2-humble'
         shell: bash
         run: |
-          if [ "${{ matrix.backend }}" = ros1 ]; then
-            ROSRUST_MSG_PATH=/usr/share/ cargo build --locked --release --features ros1
-          else
-            source /opt/ros/humble/setup.bash
-            cargo build --locked --release --features ros2
-          fi
+          .github/install-ros-packages.sh ros2-humble
+          source /opt/ros/humble/setup.bash
+          cargo build --locked --release --features ros2
       - name: Upload
         run: |
           name="termviz-$GITHUB_REF_NAME-${{ matrix.backend }}-x86_64-linux"

@@ -15,6 +15,7 @@ mod transformation;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{value_parser, Arg, ArgAction, Command};
@@ -27,6 +28,7 @@ use crossterm::{
 use dialoguer::Confirm;
 use std::error::Error;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::Notify;
 
 fn restore_terminal() -> std::io::Result<()> {
     disable_raw_mode()?;
@@ -136,10 +138,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let quit = Arc::new(Notify::new());
+    let quit_sender = quit.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = interrupt.recv() => (),
+            _ = hangup.recv() => (),
+            _ = terminate.recv() => (),
+        }
+        quit_sender.notify_one();
+        // A frozen terminal, such as a stalled SSH session, blocks the UI while it draws.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        app_modes::teleoperate::stop_robot();
+        let _ = disable_raw_mode();
+        std::process::exit(1);
+    });
 
     println!("Initiating terminal");
 
-    let rate = Duration::from_millis(1000 / conf.target_framerate as u64);
+    let rate = Duration::from_secs_f64(1.0 / conf.target_framerate as f64);
 
     // Dropping the app stops a moving robot, whichever way this function ends.
     let mut running_app = app::App::new(tf.clone(), conf, config_path);
@@ -151,9 +168,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let result: Result<(), Box<dyn Error>> = loop {
         tokio::select! {
             _ = tokio::time::sleep(rate) => (),
-            _ = interrupt.recv() => break Ok(()),
-            _ = hangup.recv() => break Ok(()),
-            _ = terminate.recv() => break Ok(()),
+            _ = quit.notified() => break Ok(()),
             maybe_event = reader.next() => match maybe_event {
                 Some(Ok(Event::Key(key))) => {
                     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
@@ -176,6 +191,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     // Stop the robot first: restoring the terminal fails if the terminal is gone.
     drop(running_app);
-    restore_terminal()?;
+    if restore_terminal().is_err() {
+        // The terminal is gone. Returning would panic, because `Terminal` reports the error to it.
+        std::process::exit(1);
+    }
     result
 }

@@ -45,3 +45,11 @@ fn signals_stop_robot() {
         quit_stops_robot(|run| run.send_signal(signal));
     }
 }
+
+#[test]
+fn sigterm_stops_robot_while_the_terminal_is_frozen() {
+    quit_stops_robot(|run| {
+        run.freeze_terminal();
+        run.send_signal("-TERM");
+    });
+}

@@ -49,7 +49,7 @@ Repo-local Cargo aliases are also available:
 
 Note: for some ROS1 setups you may need `ROSRUST_MSG_PATH=/usr/share/` when building.
 
-After the build succeeded, the executable will be located in `target/release/` and can be used directly. A ROS1 binary needs no ROS libraries, so it can be copied directly on a robot or another computer. A ROS2 binary uses the ROS2 libraries, so the target needs the same ROS2 distribution, and its `setup.bash` must be sourced.
+After the build succeeded, the executable will be located in `target/release/` and can be used directly. A ROS1 binary needs no ROS libraries, so it can be copied directly on a robot or another computer, if that computer has the same or a newer version of Ubuntu than the build computer. The ROS1 binary of a release works on Ubuntu 20.04 and newer. A ROS2 binary uses the ROS2 libraries, so the target needs the same ROS2 distribution, and its `setup.bash` must be sourced.
 
 ## How to use
 
@@ -89,7 +89,7 @@ This mode allows to visualize images received on the topics specified under `ima
 
 ### Topic Manager
 
-The topic manager can add and remove topics int the termviz config. When confirmed, the config is stored in the file that was passed on the command line, or else in `~/.config/termviz/termviz.yml`. Topics that stay active keep their settings. TermViz must be restarted to use the new config.
+The topic manager can add and remove topics int the termviz config. When confirmed, the config is stored in the file that was passed on the command line, or else in `~/.config/termviz/termviz.yml`. Topics that stay active keep their settings, but comments in the file are lost. TermViz must be restarted to use the new config.
 Only supported topics are displayed, topics can only be in the active or in the available list.
 
 ## Default config

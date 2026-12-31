@@ -285,6 +285,8 @@ pub struct PtyRun {
     pub child: Box<dyn portable_pty::Child + Send>,
     pub output: Arc<Mutex<String>>,
     pub writer: Box<dyn Write + Send>,
+    /// What a user sees on the terminal.
+    pub screen: Arc<Mutex<vt100::Parser>>,
     frozen: Arc<AtomicBool>,
 }
 
@@ -370,6 +372,8 @@ where
     let output_clone = Arc::clone(&output);
     let frozen = Arc::new(AtomicBool::new(false));
     let frozen_clone = frozen.clone();
+    let screen = Arc::new(Mutex::new(vt100::Parser::new(24, 80, 0)));
+    let screen_clone = screen.clone();
 
     let mut reader = pair
         .master
@@ -384,6 +388,7 @@ where
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    screen_clone.lock().unwrap().process(&buf[..n]);
                     let chunk = String::from_utf8_lossy(&buf[..n]);
                     output_clone.lock().unwrap().push_str(&chunk);
                 }
@@ -401,6 +406,7 @@ where
         child,
         output,
         writer,
+        screen,
         frozen,
     })
 }

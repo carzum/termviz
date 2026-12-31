@@ -3,19 +3,18 @@ use crate::app_modes::{input, AppMode, BaseMode};
 use crate::config::{TeleopConfig, TeleopMode};
 use crate::ros;
 use crate::ros::types;
+use ratatui::widgets::canvas::Context;
 use std::cell::RefCell;
 use std::rc::Rc;
-use tui::backend::Backend;
-use tui::widgets::canvas::Context;
 
 pub struct Teleoperate {
     viewport: Rc<RefCell<Viewport>>,
     current_velocities: Velocities,
-    cmd_vel_pub: ros::TwistPublisher,
+    cmd_vel_pub: Option<ros::TwistPublisher>, // None in unit tests, which run without ROS
+    last_sent: Option<types::Twist>,
     increment: f64,
     increment_step: f64,
     publish_cmd_vel_when_idle: bool,
-    has_published_zero_once: bool,
     mode: TeleopMode,
     max_vel: f64,
 }
@@ -37,7 +36,15 @@ fn move_towards_zero(mut num: f64, increment: f64) -> f64 {
 
 impl Teleoperate {
     pub fn new(viewport: Rc<RefCell<Viewport>>, config: TeleopConfig) -> Teleoperate {
-        let cmd_vel_publisher = ros::publish_twist(&config.cmd_vel_topic, 1).unwrap();
+        let publisher = ros::publish_twist(&config.cmd_vel_topic, 1).unwrap();
+        Teleoperate::with_publisher(viewport, config, Some(publisher))
+    }
+
+    fn with_publisher(
+        viewport: Rc<RefCell<Viewport>>,
+        config: TeleopConfig,
+        cmd_vel_pub: Option<ros::TwistPublisher>,
+    ) -> Teleoperate {
         let initial_velocities = Velocities {
             x: 0.,
             y: 0.,
@@ -45,112 +52,84 @@ impl Teleoperate {
         };
         Teleoperate {
             viewport: viewport,
-            cmd_vel_pub: cmd_vel_publisher,
+            cmd_vel_pub,
+            last_sent: None,
             current_velocities: initial_velocities,
             increment: config.default_increment,
             increment_step: config.increment_step,
             publish_cmd_vel_when_idle: config.publish_cmd_vel_when_idle,
-            has_published_zero_once: true, // Initialize to true so the robot is not stopped when entering the mode
             mode: config.mode,
             max_vel: config.max_vel,
         }
     }
 }
 
-impl<B: Backend> BaseMode<B> for Teleoperate {}
+impl BaseMode for Teleoperate {}
+
+impl Drop for Teleoperate {
+    /// Stops the robot when termviz quits, also after an error or a panic.
+    fn drop(&mut self) {
+        if self.is_robot_moving() {
+            self.reset();
+            // The middleware sends in the background: give it time before the process ends.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+impl Velocities {
+    fn is_zero(&self) -> bool {
+        self.x == 0.0 && self.y == 0.0 && self.theta == 0.0
+    }
+}
 
 impl Teleoperate {
+    /// Returns true if the last command that was sent is not a stop.
+    fn is_robot_moving(&self) -> bool {
+        self.last_sent.map_or(false, |t| {
+            t.linear_x != 0.0 || t.linear_y != 0.0 || t.angular_z != 0.0
+        })
+    }
+
     fn publish_current_cmd_val(&mut self) {
-        ros::send_twist(
-            &self.cmd_vel_pub,
-            types::Twist {
-                linear_x: self.current_velocities.x,
-                linear_y: self.current_velocities.y,
-                angular_z: self.current_velocities.theta,
-            },
-        );
+        let twist = types::Twist {
+            linear_x: self.current_velocities.x,
+            linear_y: self.current_velocities.y,
+            angular_z: self.current_velocities.theta,
+        };
+        if let Some(publisher) = &self.cmd_vel_pub {
+            ros::send_twist(publisher, twist);
+        }
+        self.last_sent = Some(twist);
     }
 }
 
 impl AppMode for Teleoperate {
     fn handle_input(&mut self, input: &String) {
         self.viewport.borrow_mut().handle_input(input);
-        if self.mode == TeleopMode::Classic {
-            match input.as_str() {
-                input::UP => {
-                    self.current_velocities.x =
-                        (self.current_velocities.x + 1 as f64 * self.increment).min(self.max_vel)
-                }
-                input::DOWN => {
-                    self.current_velocities.x =
-                        (self.current_velocities.x - 1 as f64 * self.increment).min(-self.max_vel)
-                }
-                input::LEFT => {
-                    self.current_velocities.y =
-                        (self.current_velocities.y + 1 as f64 * self.increment).min(self.max_vel)
-                }
-                input::RIGHT => {
-                    self.current_velocities.y =
-                        (self.current_velocities.y - 1 as f64 * self.increment).min(-self.max_vel)
-                }
-                input::ROTATE_LEFT => {
-                    self.current_velocities.theta = (self.current_velocities.theta
-                        + 1 as f64 * self.increment)
-                        .min(self.max_vel)
-                }
-                input::ROTATE_RIGHT => {
-                    self.current_velocities.theta = (self.current_velocities.theta
-                        - 1 as f64 * self.increment)
-                        .min(-self.max_vel)
-                }
-                input::INCREMENT_STEP => self.increment += self.increment_step,
-                input::DECREMENT_STEP => {
-                    self.increment = self
-                        .increment_step
-                        .max(self.increment - self.increment_step)
-                }
-                _ => self.reset(),
+        // Safe mode slows down by one increment per tick, so it needs a bigger push.
+        let step = match self.mode {
+            TeleopMode::Classic => self.increment,
+            TeleopMode::Safe => 2.0 * self.increment,
+        };
+        let max_vel = self.max_vel;
+        let change = |velocity: &mut f64, delta: f64| {
+            *velocity = (*velocity + delta).clamp(-max_vel, max_vel);
+        };
+        match input.as_str() {
+            input::UP => change(&mut self.current_velocities.x, step),
+            input::DOWN => change(&mut self.current_velocities.x, -step),
+            input::LEFT => change(&mut self.current_velocities.y, step),
+            input::RIGHT => change(&mut self.current_velocities.y, -step),
+            input::ROTATE_LEFT => change(&mut self.current_velocities.theta, step),
+            input::ROTATE_RIGHT => change(&mut self.current_velocities.theta, -step),
+            input::INCREMENT_STEP => self.increment += self.increment_step,
+            input::DECREMENT_STEP => {
+                self.increment = self
+                    .increment_step
+                    .max(self.increment - self.increment_step)
             }
-        } else {
-            match input.as_str() {
-                input::UP => {
-                    let new_vel =
-                        (self.current_velocities.x + 2 as f64 * self.increment).min(self.max_vel);
-                    self.current_velocities.x = new_vel;
-                }
-                input::DOWN => {
-                    let new_vel =
-                        (self.current_velocities.x - 2 as f64 * self.increment).max(-self.max_vel);
-                    self.current_velocities.x = new_vel;
-                }
-                input::LEFT => {
-                    let new_vel =
-                        (self.current_velocities.y + 2 as f64 * self.increment).min(self.max_vel);
-                    self.current_velocities.y = new_vel;
-                }
-                input::RIGHT => {
-                    let new_vel =
-                        (self.current_velocities.y - 2 as f64 * self.increment).max(-self.max_vel);
-                    self.current_velocities.y = new_vel;
-                }
-                input::ROTATE_LEFT => {
-                    let new_vel = (self.current_velocities.theta + 2 as f64 * self.increment)
-                        .min(self.max_vel);
-                    self.current_velocities.theta = new_vel;
-                }
-                input::ROTATE_RIGHT => {
-                    let new_vel = (self.current_velocities.theta - 2 as f64 * self.increment)
-                        .max(-self.max_vel);
-                    self.current_velocities.theta = new_vel;
-                }
-                input::INCREMENT_STEP => self.increment += self.increment_step,
-                input::DECREMENT_STEP => {
-                    self.increment = self
-                        .increment_step
-                        .max(self.increment - self.increment_step)
-                }
-                _ => self.reset(),
-            }
+            _ => self.reset(),
         }
     }
 
@@ -158,6 +137,11 @@ impl AppMode for Teleoperate {
         // If the velocity is reset to 0 only publish it once
         // this prevents the robot from being blocked if the
         // app mode is not closed
+        let idle = self.current_velocities.is_zero() && !self.is_robot_moving();
+        if !idle || self.publish_cmd_vel_when_idle {
+            self.publish_current_cmd_val();
+        }
+        // Slow down after publishing, so that a key press always reaches the robot.
         if self.mode == TeleopMode::Safe {
             self.current_velocities.x =
                 move_towards_zero(self.current_velocities.x, self.increment);
@@ -165,21 +149,6 @@ impl AppMode for Teleoperate {
                 move_towards_zero(self.current_velocities.y, self.increment);
             self.current_velocities.theta =
                 move_towards_zero(self.current_velocities.theta, self.increment);
-        };
-        if !self.publish_cmd_vel_when_idle
-            && self.current_velocities.x == 0 as f64
-            && self.current_velocities.y == 0 as f64
-            && self.current_velocities.theta == 0 as f64
-        {
-            // If we did not publish the stop, do it once
-            if !self.has_published_zero_once {
-                self.has_published_zero_once = true;
-                self.publish_current_cmd_val()
-            }
-        } else {
-            // Otherwise just publish
-            self.has_published_zero_once = false;
-            self.publish_current_cmd_val()
         };
     }
 
@@ -216,11 +185,11 @@ impl AppMode for Teleoperate {
             ],
             [
                 input::RIGHT.to_string(),
-                "Moves positively along the y axis.".to_string(),
+                "Moves negatively along the y axis.".to_string(),
             ],
             [
                 input::LEFT.to_string(),
-                "Moves negatively along the y axis.".to_string(),
+                "Moves positively along the y axis.".to_string(),
             ],
             [
                 input::ROTATE_LEFT.to_string(),
@@ -263,12 +232,72 @@ impl UseViewport for Teleoperate {
 
     fn info(&self) -> String {
         format!(
-            "Velocity step: {:.2}, Mode: {}, Velocities: x: {:.2}, y: {:.2}, theta: {:.2}",
+            "Velocity step: {:.2}, Mode: {}, Velocities: x: {:.2}, y: {:.2}, theta: {:.2}{}",
             &self.increment,
             self.mode,
             self.current_velocities.x,
             self.current_velocities.y,
             self.current_velocities.theta,
+            self.viewport.borrow().info(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_modes::viewport::tests::{tf_at, viewport};
+
+    fn teleop(mode: TeleopMode) -> Teleoperate {
+        let viewport = Rc::new(RefCell::new(viewport(tf_at(0.0, 0.0))));
+        let config = TeleopConfig {
+            mode,
+            ..TeleopConfig::default()
+        };
+        Teleoperate::with_publisher(viewport, config, None)
+    }
+
+    fn press(teleop: &mut Teleoperate, input: &str, times: usize) {
+        for _ in 0..times {
+            teleop.handle_input(&input.to_string());
+        }
+    }
+
+    #[test]
+    fn speed_is_limited_in_every_direction() {
+        for mode in [TeleopMode::Classic, TeleopMode::Safe] {
+            let mut teleop = teleop(mode);
+            for (input, x, y, theta) in [
+                (input::UP, 0.2, 0.0, 0.0),
+                (input::DOWN, -0.2, 0.0, 0.0),
+                (input::LEFT, 0.0, 0.2, 0.0),
+                (input::RIGHT, 0.0, -0.2, 0.0),
+                (input::ROTATE_LEFT, 0.0, 0.0, 0.2),
+                (input::ROTATE_RIGHT, 0.0, 0.0, -0.2),
+            ] {
+                teleop.reset();
+                press(&mut teleop, input, 10);
+                let v = &teleop.current_velocities;
+                assert_eq!((v.x, v.y, v.theta), (x, y, theta), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_mode_reverses_by_one_increment() {
+        let mut teleop = teleop(TeleopMode::Classic);
+        press(&mut teleop, input::DOWN, 1);
+        assert_eq!(teleop.current_velocities.x, -0.1);
+    }
+
+    #[test]
+    fn safe_mode_publishes_a_key_press_with_a_big_increment_then_stops() {
+        let mut teleop = teleop(TeleopMode::Safe);
+        press(&mut teleop, input::INCREMENT_STEP, 3);
+        press(&mut teleop, input::UP, 1);
+        teleop.run();
+        assert_eq!(teleop.last_sent.unwrap().linear_x, 0.2);
+        teleop.run();
+        assert_eq!(teleop.last_sent.unwrap().linear_x, 0.0);
     }
 }

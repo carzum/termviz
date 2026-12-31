@@ -1,12 +1,34 @@
 use crate::config::{Color, PoseListenerConfig};
 use crate::ros;
+use crate::ros::tf::TfClient;
 use crate::ros::types;
-use crate::transformation::ros_pose_to_isometry;
+use crate::transformation::{ros_pose_to_isometry, ros_transform_to_isometry};
 use nalgebra::geometry::{Isometry3, Point3};
+use ratatui::style;
+use ratatui::widgets::canvas::Line;
 use std::option::Option;
 use std::sync::{Arc, RwLock};
-use tui::style;
-use tui::widgets::canvas::Line;
+
+/// Returns the poses in the static frame, or None if TF does not know their frame.
+fn to_static_frame<'a>(
+    tf: &dyn TfClient,
+    static_frame: &str,
+    header: &types::Header,
+    poses: impl Iterator<Item = &'a types::Pose>,
+) -> Option<Vec<Isometry3<f64>>> {
+    // Some publishers leave the frame empty. Their poses are taken as they are.
+    let frame_to_static = if header.frame_id.is_empty() {
+        Isometry3::identity()
+    } else {
+        let tf = tf.lookup_transform(static_frame, &header.frame_id, header.stamp);
+        ros_transform_to_isometry(&tf.ok()?.transform)
+    };
+    Some(
+        poses
+            .map(|pose| frame_to_static * ros_pose_to_isometry(pose))
+            .collect(),
+    )
+}
 
 fn pose_to_arrow(pose: &Isometry3<f64>, length: f64, color: &Color) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
@@ -69,7 +91,7 @@ fn pose_to_axes(pose: &Isometry3<f64>, length: f64) -> Vec<Line> {
     lines
 }
 
-fn poses_to_lines(poses: &Vec<Isometry3<f64>>, color: &Color) -> Vec<Line> {
+fn poses_to_lines(poses: &[Isometry3<f64>], color: &Color) -> Vec<Line> {
     poses
         .windows(2)
         .map(|w| {
@@ -86,6 +108,22 @@ fn poses_to_lines(poses: &Vec<Isometry3<f64>>, color: &Color) -> Vec<Line> {
         .collect()
 }
 
+fn poses_in_style(poses: &[Isometry3<f64>], config: &PoseListenerConfig) -> Vec<Line> {
+    match config.style.as_str() {
+        "arrow" => poses
+            .iter()
+            .flat_map(|p| pose_to_arrow(p, config.length, &config.color))
+            .collect(),
+        // Older versions accepted only "axes" for PoseStamped.
+        "axis" | "axes" => poses
+            .iter()
+            .flat_map(|p| pose_to_axes(p, config.length))
+            .collect(),
+        "line" => poses_to_lines(poses, &config.color),
+        _ => Vec::new(),
+    }
+}
+
 pub struct PoseStampedListener {
     config: PoseListenerConfig,
     pose: Arc<RwLock<Option<Isometry3<f64>>>>,
@@ -93,13 +131,19 @@ pub struct PoseStampedListener {
 }
 
 impl PoseStampedListener {
-    pub fn new(config: PoseListenerConfig) -> PoseStampedListener {
+    pub fn new(
+        config: PoseListenerConfig,
+        tf: Arc<dyn TfClient>,
+        static_frame: String,
+    ) -> PoseStampedListener {
         let pose = Arc::new(RwLock::new(None));
         let cb_pose = pose.clone();
         let sub =
             ros::subscribe_pose_stamped(&config.topic, 2, move |pose_msg: types::PoseStamped| {
-                let pose_iso = ros_pose_to_isometry(&pose_msg.pose);
-                *cb_pose.write().unwrap() = Some(pose_iso);
+                let poses = std::iter::once(&pose_msg.pose);
+                if let Some(poses) = to_static_frame(&*tf, &static_frame, &pose_msg.header, poses) {
+                    *cb_pose.write().unwrap() = poses.first().copied();
+                }
             })
             .unwrap();
 
@@ -111,14 +155,7 @@ impl PoseStampedListener {
     }
 
     pub fn get_lines(&self) -> Vec<Line> {
-        match *self.pose.read().unwrap() {
-            Some(p) => match self.config.style.as_str() {
-                "arrow" => pose_to_arrow(&p, self.config.length, &self.config.color),
-                "axes" => pose_to_axes(&p, self.config.length),
-                _ => Vec::new(),
-            },
-            None => Vec::new(),
-        }
+        poses_in_style(self.pose.read().unwrap().as_slice(), &self.config)
     }
 }
 
@@ -129,17 +166,20 @@ pub struct PoseArrayListener {
 }
 
 impl PoseArrayListener {
-    pub fn new(config: PoseListenerConfig) -> PoseArrayListener {
+    pub fn new(
+        config: PoseListenerConfig,
+        tf: Arc<dyn TfClient>,
+        static_frame: String,
+    ) -> PoseArrayListener {
         let poses = Arc::new(RwLock::new(Vec::<Isometry3<f64>>::new()));
         let cb_poses = poses.clone();
         let sub =
             ros::subscribe_pose_array(&config.topic, 2, move |pose_array: types::PoseArray| {
-                let poses_iso = pose_array
-                    .poses
-                    .into_iter()
-                    .map(|p| ros_pose_to_isometry(&p))
-                    .collect();
-                *cb_poses.write().unwrap() = poses_iso;
+                let poses = pose_array.poses.iter();
+                if let Some(poses) = to_static_frame(&*tf, &static_frame, &pose_array.header, poses)
+                {
+                    *cb_poses.write().unwrap() = poses;
+                }
             })
             .unwrap();
 
@@ -151,32 +191,7 @@ impl PoseArrayListener {
     }
 
     pub fn get_lines(&self) -> Vec<Line> {
-        if self.poses.read().unwrap().is_empty() {
-            return Vec::new();
-        }
-        match self.config.style.as_str() {
-            "arrow" => self
-                .poses
-                .read()
-                .unwrap()
-                .iter()
-                .map(|p| pose_to_arrow(&p, self.config.length, &self.config.color))
-                .collect::<Vec<Vec<Line>>>()
-                .into_iter()
-                .reduce(|a, b| a.into_iter().chain(b.into_iter()).collect())
-                .unwrap(),
-            "axis" => self
-                .poses
-                .read()
-                .unwrap()
-                .iter()
-                .map(|p| pose_to_axes(&p, self.config.length))
-                .collect::<Vec<Vec<Line>>>()
-                .into_iter()
-                .reduce(|a, b| a.into_iter().chain(b.into_iter()).collect())
-                .unwrap(),
-            _ => Vec::new(),
-        }
+        poses_in_style(&self.poses.read().unwrap(), &self.config)
     }
 }
 
@@ -187,16 +202,18 @@ pub struct PathListener {
 }
 
 impl PathListener {
-    pub fn new(config: PoseListenerConfig) -> PathListener {
+    pub fn new(
+        config: PoseListenerConfig,
+        tf: Arc<dyn TfClient>,
+        static_frame: String,
+    ) -> PathListener {
         let poses = Arc::new(RwLock::new(Vec::<Isometry3<f64>>::new()));
         let cb_poses = poses.clone();
         let sub = ros::subscribe_path(&config.topic, 2, move |path: types::Path| {
-            let poses_iso = path
-                .poses
-                .into_iter()
-                .map(|p| ros_pose_to_isometry(&p.pose))
-                .collect();
-            *cb_poses.write().unwrap() = poses_iso;
+            let poses = path.poses.iter().map(|p| &p.pose);
+            if let Some(poses) = to_static_frame(&*tf, &static_frame, &path.header, poses) {
+                *cb_poses.write().unwrap() = poses;
+            }
         })
         .unwrap();
 
@@ -208,32 +225,45 @@ impl PathListener {
     }
 
     pub fn get_lines(&self) -> Vec<Line> {
-        if self.poses.read().unwrap().is_empty() {
-            return Vec::new();
+        poses_in_style(&self.poses.read().unwrap(), &self.config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_modes::viewport::tests::tf_at;
+    use crate::config::TermvizConfig;
+    use crate::ros::tf::TfError;
+
+    #[test]
+    fn default_styles_are_drawn() {
+        let config = TermvizConfig::default();
+        let poses = [Isometry3::identity(), Isometry3::translation(1.0, 0.0, 0.0)];
+        for topic in [
+            &config.pose_stamped_topics[0],
+            &config.pose_array_topics[0],
+            &config.path_topics[0],
+        ] {
+            assert!(!poses_in_style(&poses, topic).is_empty(), "{}", topic.topic);
         }
-        match self.config.style.as_str() {
-            "arrow" => self
-                .poses
-                .read()
-                .unwrap()
-                .iter()
-                .map(|p| pose_to_arrow(&p, self.config.length, &self.config.color))
-                .collect::<Vec<Vec<Line>>>()
-                .into_iter()
-                .reduce(|a, b| a.into_iter().chain(b.into_iter()).collect())
-                .unwrap(),
-            "axis" => self
-                .poses
-                .read()
-                .unwrap()
-                .iter()
-                .map(|p| pose_to_axes(&p, self.config.length))
-                .collect::<Vec<Vec<Line>>>()
-                .into_iter()
-                .reduce(|a, b| a.into_iter().chain(b.into_iter()).collect())
-                .unwrap(),
-            "line" => poses_to_lines(&self.poses.read().unwrap(), &self.config.color),
-            _ => Vec::new(),
-        }
+    }
+
+    #[test]
+    fn poses_are_moved_to_the_static_frame() {
+        let tf = tf_at(10.0, 0.0);
+        let mut pose = types::Pose::default();
+        pose.position.x = 1.0;
+        pose.orientation.w = 1.0;
+        let mut header = types::Header::default();
+        let x = |header: &types::Header| {
+            to_static_frame(&*tf, "map", header, std::iter::once(&pose))
+                .map(|poses| poses[0].translation.x)
+        };
+        assert_eq!(x(&header), Some(1.0));
+        header.frame_id = "odom".to_string();
+        assert_eq!(x(&header), Some(11.0));
+        *tf.0.lock().unwrap() = Err(TfError("unknown".to_string()));
+        assert_eq!(x(&header), None);
     }
 }

@@ -1,3 +1,4 @@
+#![cfg(feature = "ros1")]
 mod support;
 
 use std::ffi::OsStr;
@@ -9,10 +10,6 @@ fn starts_without_tf_prompt_when_static_tf_published() {
         eprintln!("skipping: set TERMVIZ_IT_ROS=1 to enable ROS integration tests");
         return;
     }
-    if !support::command_exists("roscore") || !support::command_exists("rosrun") {
-        eprintln!("skipping: ROS tools not found in PATH (need roscore + rosrun)");
-        return;
-    }
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("termviz.yml");
@@ -21,22 +18,10 @@ fn starts_without_tf_prompt_when_static_tf_published() {
     let ros_port = support::pick_unused_port();
     let ros_master_uri = format!("http://127.0.0.1:{ros_port}");
 
-    let _roscore = match support::spawn_roscore(ros_port, tmp.path()) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("skipping: failed to start roscore: {e}");
-            return;
-        }
-    };
+    let _roscore = support::spawn_roscore(ros_port, tmp.path()).expect("failed to start roscore");
 
-    let _tf =
-        match support::spawn_static_tf(ros_port, &ros_master_uri, "map", "base_link", tmp.path()) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("skipping: failed to start static TF publisher: {e}");
-                return;
-            }
-        };
+    let _tf = support::spawn_static_tf(ros_port, &ros_master_uri, "map", "base_link", tmp.path())
+        .expect("failed to start static TF publisher");
 
     let env = vec![
         ("ROS_MASTER_URI", ros_master_uri.as_str()),
@@ -51,13 +36,8 @@ fn starts_without_tf_prompt_when_static_tf_published() {
         OsStr::new("3"),
     ];
 
-    let mut run = match support::spawn_termviz_pty(args, &env) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("skipping: failed to start termviz under PTY: {e}");
-            return;
-        }
-    };
+    let mut run =
+        support::spawn_termviz_pty(args, &env).expect("failed to start termviz under PTY");
 
     let started_tui = run.wait_for_output_contains("Initiating terminal", Duration::from_secs(6));
     assert!(

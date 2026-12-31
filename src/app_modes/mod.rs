@@ -6,8 +6,7 @@ pub mod teleoperate;
 pub mod topic_managment;
 pub mod viewport;
 
-use tui::backend::Backend;
-use tui::Frame;
+use ratatui::Frame;
 
 pub mod input {
     //! A module that contains the input actions that can be mapped to keys.
@@ -65,13 +64,13 @@ pub trait AppMode {
 }
 
 /// Represents something that can be drawn on the screen
-pub trait Drawable<B: Backend> {
+pub trait Drawable {
     /// Draws on the specified frame.
     ///
     /// # Arguments
     /// - `f`: the frame on which to draw
-    fn draw(&self, f: &mut Frame<B>);
+    fn draw(&self, f: &mut Frame);
 }
 
 /// Represents the traits that any mode in termviz must implement
-pub trait BaseMode<B: Backend>: AppMode + Drawable<B> {}
+pub trait BaseMode: AppMode + Drawable {}

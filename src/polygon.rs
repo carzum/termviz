@@ -3,9 +3,9 @@ use crate::ros::tf::TfClient;
 use crate::ros::types;
 use crate::{config::ListenerConfigColor, transformation::ros_transform_to_isometry};
 use nalgebra::Point3;
+use ratatui::style::Color;
+use ratatui::widgets::canvas::Line;
 use std::sync::{Arc, RwLock};
-use tui::style::Color;
-use tui::widgets::canvas::Line;
 
 pub fn read_points(msg: &types::Polygon) -> Vec<Point3<f64>> {
     let n_pts = msg.points.len();

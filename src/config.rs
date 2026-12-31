@@ -1,10 +1,11 @@
 use crate::app_modes::input;
 use confy;
+use ratatui::style::Color as TuiColor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::PathBuf;
 use strum_macros::Display;
-use tui::style::Color as TuiColor;
 
 const DEFAULT_PATH: &str = "/etc/termviz/termviz.yml";
 
@@ -439,6 +440,66 @@ key_mapping: {}
         assert_eq!(cfg.teleop.mode, default.mode);
         assert_eq!(cfg.teleop.max_vel, default.max_vel);
     }
+
+    #[test]
+    fn rejects_values_that_would_crash() {
+        assert_eq!(TermvizConfig::default().validate(), Ok(()));
+        let broken: [fn(&mut TermvizConfig); 6] = [
+            |c| c.target_framerate = 0,
+            |c| c.visible_area = vec![-5.0, 5.0],
+            |c| c.visible_area = vec![5.0, -5.0, -5.0, 5.0],
+            |c| c.zoom_factor = 0.0,
+            |c| c.teleop.max_vel = f64::NAN,
+            |c| {
+                c.key_mapping.insert("Up".to_string(), String::new());
+            },
+        ];
+        for (i, break_config) in broken.iter().enumerate() {
+            let mut config = TermvizConfig::default();
+            break_config(&mut config);
+            assert!(config.validate().is_err(), "case {i} was accepted");
+        }
+    }
+}
+
+impl TermvizConfig {
+    /// Rejects values that would crash termviz or make the teleoperation unsafe.
+    fn validate(&self) -> Result<(), String> {
+        if !(1..=1000).contains(&self.target_framerate) {
+            return Err(format!(
+                "target_framerate must be between 1 and 1000, got {}",
+                self.target_framerate
+            ));
+        }
+        match self.visible_area.as_slice() {
+            [x_min, x_max, y_min, y_max] if x_min < x_max && y_min < y_max => (),
+            area => {
+                return Err(format!(
+                    "visible_area must be [x_min, x_max, y_min, y_max], got {:?}",
+                    area
+                ))
+            }
+        }
+        if !(self.zoom_factor > 0.0 && self.zoom_factor.is_finite()) {
+            return Err(format!(
+                "zoom_factor must be greater than 0, got {}",
+                self.zoom_factor
+            ));
+        }
+        for (name, value) in [
+            ("max_vel", self.teleop.max_vel),
+            ("default_increment", self.teleop.default_increment),
+            ("increment_step", self.teleop.increment_step),
+        ] {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(format!("teleop.{name} must not be negative, got {value}"));
+            }
+        }
+        if let Some((action, _)) = self.key_mapping.iter().find(|(_, key)| key.is_empty()) {
+            return Err(format!("key_mapping has no key for {action:?}"));
+        }
+        Ok(())
+    }
 }
 
 impl Default for TermvizConfig {
@@ -472,7 +533,11 @@ impl Default for TermvizConfig {
 /// 2. from the default user config path, if it exists;
 /// 3. from the default global config path, if it exists;
 /// 4. or with default values.
-pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy::ConfyError> {
+///
+/// Also returns the path where changes to the config must be saved.
+pub fn get_config(
+    custom_path: Option<&PathBuf>,
+) -> Result<(TermvizConfig, PathBuf), Box<dyn Error>> {
     let default_path = PathBuf::from(DEFAULT_PATH);
     let user_path = confy::get_configuration_file_path("termviz", "termviz")?;
 
@@ -484,13 +549,15 @@ pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy:
         }
     });
 
-    let cfg = if load_config_path.exists() {
+    let cfg: TermvizConfig = if load_config_path.exists() {
         println!("Loading config from: {:?}", load_config_path);
         confy::load_path(&load_config_path)?
     } else {
         println!("No config found at {:?}, using defaults.", load_config_path);
         TermvizConfig::default()
     };
+    cfg.validate()
+        .map_err(|e| format!("Invalid config {:?}: {}", load_config_path, e))?;
 
     // Always update user config, unless a custom path was used.
     if custom_path.is_none() {
@@ -499,5 +566,5 @@ pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy:
             Err(e) => println!("Error updating config at user path: {:?}", e),
         }
     }
-    Ok(cfg)
+    Ok((cfg, custom_path.cloned().unwrap_or(user_path)))
 }

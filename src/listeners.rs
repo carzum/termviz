@@ -85,15 +85,15 @@ impl Listeners {
 
         let pose_stamped = pose_stamped_topics
             .into_iter()
-            .map(|topic| pose::PoseStampedListener::new(topic))
+            .map(|topic| pose::PoseStampedListener::new(topic, tf.clone(), static_frame.clone()))
             .collect();
         let pose_array = pose_array_topics
             .into_iter()
-            .map(|topic| pose::PoseArrayListener::new(topic))
+            .map(|topic| pose::PoseArrayListener::new(topic, tf.clone(), static_frame.clone()))
             .collect();
         let paths = path_topics
             .into_iter()
-            .map(|topic| pose::PathListener::new(topic))
+            .map(|topic| pose::PathListener::new(topic, tf.clone(), static_frame.clone()))
             .collect();
         Listeners {
             lasers,

@@ -7,31 +7,31 @@ use crossterm::{
     execute,
     terminal::{enable_raw_mode, size, EnterAlternateScreen},
 };
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, Wrap};
+use ratatui::{Frame, Terminal};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::io;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use tui::backend::Backend;
-use tui::backend::CrosstermBackend;
-use tui::layout::{Alignment, Constraint, Direction, Layout};
-use tui::style::{Color, Modifier, Style};
-use tui::text::{Span, Spans};
-use tui::widgets::{Block, Borders, Paragraph, Row, Table, Wrap};
-use tui::{Frame, Terminal};
 
 use crate::ros::tf::TfClient;
 
-pub struct App<B: Backend> {
+pub struct App {
     mode: usize,
     show_help: bool,
     keymap: HashMap<String, String>,
-    app_modes: Vec<Box<dyn app_modes::BaseMode<B>>>,
+    app_modes: Vec<Box<dyn app_modes::BaseMode>>,
 }
 
-impl<B: Backend> App<B> {
-    pub fn new(tf: Arc<dyn TfClient>, config: TermvizConfig) -> App<B> {
+impl App {
+    pub fn new(tf: Arc<dyn TfClient>, config: TermvizConfig, config_path: PathBuf) -> App {
         let config_copy = config.clone();
         let listeners = Listeners::new(
             tf.clone(),
@@ -67,6 +67,7 @@ impl<B: Backend> App<B> {
         ));
         let topic_manager = Box::new(app_modes::topic_managment::LazyTopicManager::new(
             config_copy,
+            config_path,
         ));
         let image_view = Box::new(app_modes::image_view::ImageView::new(config.image_topics));
         App {
@@ -90,7 +91,7 @@ impl<B: Backend> App<B> {
         self.app_modes[self.mode - 1].run();
     }
 
-    pub fn draw(&self, f: &mut Frame<B>) {
+    pub fn draw(&self, f: &mut Frame) {
         if self.show_help {
             self.show_help(f);
         } else {
@@ -142,10 +143,7 @@ impl<B: Backend> App<B> {
         self.app_modes[self.mode - 1].handle_input(input);
     }
 
-    pub fn show_help(&self, f: &mut Frame<B>)
-    where
-        B: Backend,
-    {
+    pub fn show_help(&self, f: &mut Frame) {
         // Text
         let mut key_bindings_raw: Vec<[String; 2]> = self
             .app_modes
@@ -181,7 +179,7 @@ impl<B: Backend> App<B> {
                 key_bindings_raw[i][0] = (i + 1).to_string() + ", " + &key_bindings_raw[i][0];
             }
         }
-        let title_text = vec![Spans::from(Span::styled(
+        let title_text = vec![Line::from(Span::styled(
             "TermViz - ".to_string() + &self.app_modes[self.mode - 1].get_name(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ))];
@@ -201,15 +199,15 @@ impl<B: Backend> App<B> {
                 ]
                 .as_ref(),
             )
-            .split(f.size());
+            .split(f.area());
 
         // Conversion into tui stuff
         let key_bindings_rows = key_bindings_raw.into_iter().map(|x| Row::new(x));
 
-        let explanation_spans: std::vec::Vec<tui::text::Spans> = self.app_modes[self.mode - 1]
+        let explanation_spans: Vec<Line> = self.app_modes[self.mode - 1]
             .get_description()
             .into_iter()
-            .map(|x| Spans::from(Span::raw(x)))
+            .map(|x| Line::from(Span::raw(x)))
             .collect();
 
         // Widget creation
@@ -225,16 +223,18 @@ impl<B: Backend> App<B> {
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false });
 
-        let key_bindings = Table::new(IntoIterator::into_iter(key_bindings_rows))
-            .block(
-                Block::default()
-                    .title(" Key binding ")
-                    .borders(Borders::ALL),
-            )
-            .header(Row::new(vec!["Key", "Function"]).style(Style::default().fg(Color::Yellow)))
-            .widths(&[Constraint::Min(9), Constraint::Percentage(100)])
-            .style(Style::default().fg(Color::White))
-            .column_spacing(10);
+        let key_bindings = Table::new(
+            key_bindings_rows,
+            [Constraint::Min(9), Constraint::Percentage(100)],
+        )
+        .block(
+            Block::default()
+                .title(" Key binding ")
+                .borders(Borders::ALL),
+        )
+        .header(Row::new(vec!["Key", "Function"]).style(Style::default().fg(Color::Yellow)))
+        .style(Style::default().fg(Color::White))
+        .column_spacing(10);
         f.render_widget(title, areas[0]);
         f.render_widget(explanation, areas[1]);
         f.render_widget(key_bindings, areas[2]);

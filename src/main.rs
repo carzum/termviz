@@ -12,22 +12,44 @@ mod polygon;
 mod pose;
 mod ros;
 mod transformation;
-use futures::{future::FutureExt, select, StreamExt};
-use futures_timer::Delay;
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{value_parser, Arg, ArgAction, Command};
 use colored::Colorize;
 use crossterm::{
-    event::{DisableMouseCapture, Event, EventStream, KeyCode, KeyEvent, KeyModifiers},
+    event::{DisableMouseCapture, Event, EventStream, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, LeaveAlternateScreen},
 };
 use dialoguer::Confirm;
 use std::error::Error;
+use tokio::signal::unix::{signal, SignalKind};
+
+fn restore_terminal() -> std::io::Result<()> {
+    disable_raw_mode()?;
+    execute!(
+        std::io::stdout(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        crossterm::cursor::Show
+    )
+}
+
+/// Restores the terminal before a panic of the UI thread is printed.
+fn install_panic_hook() {
+    let ui_thread = std::thread::current().id();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // A panic in a subscriber task does not end the UI, so leave the terminal alone.
+        if std::thread::current().id() == ui_thread {
+            let _ = restore_terminal();
+        }
+        default_hook(info);
+    }));
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -52,7 +74,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .after_help("More documentation can be found at: https://github.com/carzum/termviz")
         .get_matches();
 
-    let conf = config::get_config(matches.get_one("config"))?;
+    let (conf, config_path) = config::get_config(matches.get_one("config"))?;
 
     println!("Connecting to ROS...");
     ros::init("termviz")?;
@@ -115,52 +137,43 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let rate = Duration::from_millis(1000 / conf.target_framerate as u64);
 
-    let default_app_config = Arc::new(Mutex::new(app::App::new(tf.clone(), conf)));
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
 
-    let mut running_app = default_app_config.lock().unwrap();
+    // Dropping the app stops a moving robot, whichever way this function ends.
+    let mut running_app = app::App::new(tf.clone(), conf, config_path);
 
-    let mut terminal = running_app.init_terminal().unwrap();
+    install_panic_hook();
+    let mut terminal = running_app.init_terminal()?;
 
     let mut reader = EventStream::new();
-    loop {
-        let mut event = reader.next().fuse();
-        let mut delay = Delay::new(rate).fuse();
-
-        select! {
-            _ = delay => (),
-            maybe_event = event => {
-                match maybe_event {
-                    Some(Ok(event)) => {
-                        if event == Event::Key(KeyEvent{code:KeyCode::Char('c'), modifiers: KeyModifiers::CONTROL}) {
-                            break;
-                        }
-                        if let Event::Key(input) = event {
-
-                            if key_to_input.contains_key(&input.code) {
-                                running_app.handle_input(&key_to_input[&input.code]);
-                            } else {
-                                running_app.handle_input(&app_modes::input::UNMAPPED.to_string());
-                            }
-                        }
-
+    let result: Result<(), Box<dyn Error>> = loop {
+        tokio::select! {
+            _ = tokio::time::sleep(rate) => (),
+            _ = hangup.recv() => break Ok(()),
+            _ = terminate.recv() => break Ok(()),
+            maybe_event = reader.next() => match maybe_event {
+                Some(Ok(Event::Key(key))) => {
+                    if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+                        break Ok(());
                     }
-                    Some(Err(e)) => println!("Error: {:?}\r", e),
-                    None => break,
+                    match key_to_input.get(&key.code) {
+                        Some(input) => running_app.handle_input(input),
+                        None => running_app.handle_input(&app_modes::input::UNMAPPED.to_string()),
+                    }
                 }
+                Some(Ok(_)) => (),
+                Some(Err(e)) => break Err(e.into()),
+                None => break Ok(()),
             }
         };
         running_app.run();
-        terminal.draw(|f| {
-            running_app.draw(f);
-        })?;
-    }
-    // restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-    Ok(())
+        if let Err(e) = terminal.draw(|f| running_app.draw(f)) {
+            break Err(e.into());
+        }
+    };
+    // Stop the robot first: restoring the terminal fails if the terminal is gone.
+    drop(running_app);
+    restore_terminal()?;
+    result
 }

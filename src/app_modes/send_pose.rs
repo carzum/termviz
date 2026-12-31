@@ -9,11 +9,10 @@ use crate::ros::types;
 use crate::transformation;
 use approx::AbsDiffEq;
 use nalgebra::{Isometry2, Vector2};
+use ratatui::style::Color;
+use ratatui::widgets::canvas::{Context, Line};
 use std::cell::RefCell;
 use std::rc::Rc;
-use tui::backend::Backend;
-use tui::style::Color;
-use tui::widgets::canvas::{Context, Line};
 
 trait BasePosePubWrapper {
     fn get_topic(&self) -> &String;
@@ -163,13 +162,15 @@ impl SendPose {
                 },
                 orientation: pose_tf.rotation,
             };
-            self.publishers[self.current_topic].send(pose, frame_id);
-            self.ghost_active = false;
+            if let Some(publisher) = self.publishers.get(self.current_topic) {
+                publisher.send(pose, frame_id);
+                self.ghost_active = false;
+            }
         }
     }
 }
 
-impl<B: Backend> BaseMode<B> for SendPose {}
+impl BaseMode for SendPose {}
 
 impl AppMode for SendPose {
     fn run(&mut self) {
@@ -204,12 +205,14 @@ impl AppMode for SendPose {
             input::ROTATE_RIGHT => self.move_new_pose(0.0, 0.0, -self.increment),
             input::INCREMENT_STEP => self.increment += 0.1,
             input::DECREMENT_STEP => self.increment -= 0.1,
-            input::NEXT => self.current_topic = (self.current_topic + 1) % self.publishers.len(),
+            input::NEXT => {
+                self.current_topic = (self.current_topic + 1) % self.publishers.len().max(1)
+            }
             input::PREVIOUS => {
                 self.current_topic = if self.current_topic > 0 {
                     self.current_topic - 1
                 } else {
-                    self.publishers.len() - 1
+                    self.publishers.len().saturating_sub(1)
                 };
             }
             input::CANCEL => self.reset(),
@@ -243,11 +246,11 @@ impl AppMode for SendPose {
             ],
             [
                 input::RIGHT.to_string(),
-                "Shifts the desired pose positively along the y axis.".to_string(),
+                "Shifts the desired pose negatively along the y axis.".to_string(),
             ],
             [
                 input::LEFT.to_string(),
-                "Shifts the desired pose negatively along the y axis.".to_string(),
+                "Shifts the desired pose positively along the y axis.".to_string(),
             ],
             [
                 input::ROTATE_LEFT.to_string(),
@@ -334,10 +337,15 @@ impl UseViewport for SendPose {
     }
 
     fn info(&self) -> String {
+        let topic = match self.publishers.get(self.current_topic) {
+            Some(publisher) => format!("Topic: /{}", publisher.get_topic()),
+            None => "No topic configured!".to_string(),
+        };
         format!(
-            "Topic: /{}, Cursor step: {:.2}",
-            &self.publishers[self.current_topic].get_topic(),
-            &self.increment
+            "{}, Cursor step: {:.2}{}",
+            topic,
+            &self.increment,
+            self.viewport.borrow().info()
         )
     }
 }

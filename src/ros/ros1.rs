@@ -195,6 +195,7 @@ impl TfClient for rustros_tf::TfListener {
         };
         self.lookup_transform(target_frame, source_frame, t)
             .map(|ts| TransformStamped {
+                age: None, // rustros_tf does not tell when a transform arrived
                 parent_frame: ts.header.frame_id,
                 child_frame: ts.child_frame_id,
                 stamp: Time {
@@ -634,7 +635,7 @@ pub fn send_twist(pub_: &TwistPublisher, msg: Twist) {
     m.linear.x = msg.linear_x;
     m.linear.y = msg.linear_y;
     m.angular.z = msg.angular_z;
-    pub_.send(m).unwrap();
+    let _ = pub_.send(m); // fails only when ROS shuts down
 }
 
 pub type PosePublisher = rosrust::Publisher<rosrust_msg::geometry_msgs::Pose>;
@@ -652,7 +653,7 @@ pub fn send_pose(pub_: &PosePublisher, pose: Pose) {
     m.orientation.y = pose.orientation.y;
     m.orientation.z = pose.orientation.z;
     m.orientation.w = pose.orientation.w;
-    pub_.send(m).unwrap();
+    let _ = pub_.send(m); // fails only when ROS shuts down
 }
 
 pub type PoseStampedPublisher = rosrust::Publisher<rosrust_msg::geometry_msgs::PoseStamped>;
@@ -671,7 +672,7 @@ pub fn send_pose_stamped(pub_: &PoseStampedPublisher, pose: Pose, frame_id: Stri
     m.pose.orientation.y = pose.orientation.y;
     m.pose.orientation.z = pose.orientation.z;
     m.pose.orientation.w = pose.orientation.w;
-    pub_.send(m).unwrap();
+    let _ = pub_.send(m); // fails only when ROS shuts down
 }
 
 pub type PoseWithCovStampedPublisher =
@@ -695,5 +696,5 @@ pub fn send_pose_with_cov_stamped(
     m.pose.pose.orientation.y = pose.orientation.y;
     m.pose.pose.orientation.z = pose.orientation.z;
     m.pose.pose.orientation.w = pose.orientation.w;
-    pub_.send(m).unwrap();
+    let _ = pub_.send(m); // fails only when ROS shuts down
 }

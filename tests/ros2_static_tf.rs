@@ -1,19 +1,15 @@
+#![cfg(feature = "ros2")]
 mod support;
 
 use serial_test::serial;
 use std::ffi::OsStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(feature = "ros2")]
 #[test]
 #[serial]
 fn starts_without_tf_prompt_when_ros2_static_tf_published() {
     if !support::integration_ros_enabled() {
         eprintln!("skipping: set TERMVIZ_IT_ROS=1 to enable ROS integration tests");
-        return;
-    }
-    if !support::command_exists("ros2") {
-        eprintln!("skipping: ROS 2 CLI not found in PATH (need ros2)");
         return;
     }
 
@@ -29,13 +25,8 @@ fn starts_without_tf_prompt_when_ros2_static_tf_published() {
         + 1)
     .to_string();
 
-    let _tf = match support::spawn_ros2_static_tf(&ros_domain_id, "map", "base_link", tmp.path()) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("skipping: failed to start ROS 2 static TF publisher: {e}");
-            return;
-        }
-    };
+    let _tf = support::spawn_ros2_static_tf(&ros_domain_id, "map", "base_link", tmp.path())
+        .expect("failed to start ROS 2 static TF publisher");
 
     let env = vec![
         ("ROS_DOMAIN_ID", ros_domain_id.as_str()),
@@ -49,13 +40,8 @@ fn starts_without_tf_prompt_when_ros2_static_tf_published() {
         OsStr::new("3"),
     ];
 
-    let mut run = match support::spawn_termviz_pty(args, &env) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("skipping: failed to start termviz under PTY: {e}");
-            return;
-        }
-    };
+    let mut run =
+        support::spawn_termviz_pty(args, &env).expect("failed to start termviz under PTY");
 
     let started_tui = run.wait_for_output_contains("Initiating terminal", Duration::from_secs(6));
     assert!(

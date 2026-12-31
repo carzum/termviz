@@ -118,10 +118,8 @@ impl Teleoperate {
             ros::send_twist(publisher, twist);
         }
         self.last_sent = Some(twist);
-        *DRIVING.lock().unwrap_or_else(PoisonError::into_inner) = self
-            .cmd_vel_pub
-            .clone()
-            .filter(|_| self.is_robot_moving());
+        *DRIVING.lock().unwrap_or_else(PoisonError::into_inner) =
+            self.cmd_vel_pub.clone().filter(|_| self.is_robot_moving());
     }
 }
 

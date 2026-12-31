@@ -77,6 +77,8 @@ pub struct TransformStamped {
     pub child_frame: String,
     pub stamp: Time,
     pub transform: Transform,
+    /// Time since the oldest dynamic transform in the chain arrived. None if it is static or unknown.
+    pub age: Option<StdDuration>,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -1,10 +1,11 @@
 use crate::app_modes::input;
 use confy;
+use ratatui::style::Color as TuiColor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::PathBuf;
 use strum_macros::Display;
-use tui::style::Color as TuiColor;
 
 const DEFAULT_PATH: &str = "/etc/termviz/termviz.yml";
 
@@ -439,6 +440,110 @@ key_mapping: {}
         assert_eq!(cfg.teleop.mode, default.mode);
         assert_eq!(cfg.teleop.max_vel, default.max_vel);
     }
+
+    #[test]
+    fn rejects_values_that_would_crash() {
+        assert_eq!(TermvizConfig::default().validate(), Ok(()));
+        let broken: [fn(&mut TermvizConfig); 8] = [
+            |c| c.target_framerate = 0,
+            |c| c.visible_area = vec![-5.0, 5.0],
+            |c| c.visible_area = vec![5.0, -5.0, -5.0, 5.0],
+            |c| c.zoom_factor = -1.0,
+            |c| c.laser_topics[0].topic = "my scan".to_string(),
+            |c| c.teleop.cmd_vel_topic = String::new(),
+            |c| c.teleop.max_vel = f64::NAN,
+            |c| {
+                c.key_mapping.insert("Up".to_string(), String::new());
+            },
+        ];
+        for (i, break_config) in broken.iter().enumerate() {
+            let mut config = TermvizConfig::default();
+            break_config(&mut config);
+            assert!(config.validate().is_err(), "case {i} was accepted");
+        }
+    }
+
+    #[test]
+    fn accepts_unusual_values_that_work() {
+        let mut config = TermvizConfig::default();
+        config.target_framerate = 2000;
+        config.visible_area = vec![-5.0, 5.0, -5.0, 5.0, 1.0];
+        config.zoom_factor = 0.0;
+        config.laser_topics[0].topic = "/robot_1/scan".to_string();
+        assert_eq!(config.validate(), Ok(()));
+        config.zoom_factor = -0.1;
+        assert_eq!(config.validate(), Ok(()));
+    }
+}
+
+/// Both ROS versions panic later on a name that this function rejects.
+fn is_topic_name(topic: &str) -> bool {
+    // ROS 2 does not allow a digit at the start of a part, and ROS 1 does.
+    let starts_with_digit = |part: &str| part.starts_with(|c: char| c.is_ascii_digit());
+    !topic.is_empty()
+        && !topic.contains("//")
+        && topic
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_/~{}".contains(c))
+        && !(cfg!(feature = "ros2") && topic.split('/').any(starts_with_digit))
+}
+
+impl TermvizConfig {
+    /// Rejects values that would crash termviz or make the teleoperation unsafe.
+    fn validate(&self) -> Result<(), String> {
+        if self.target_framerate < 1 {
+            return Err(format!(
+                "target_framerate must be 1 or more, got {}",
+                self.target_framerate
+            ));
+        }
+        match self.visible_area.as_slice() {
+            [x_min, x_max, y_min, y_max, ..] if x_min < x_max && y_min < y_max => (),
+            area => {
+                return Err(format!(
+                    "visible_area must be [x_min, x_max, y_min, y_max], got {:?}",
+                    area
+                ))
+            }
+        }
+        if !(self.zoom_factor > -1.0 && self.zoom_factor.is_finite()) {
+            return Err(format!(
+                "zoom_factor must be greater than -1, got {}",
+                self.zoom_factor
+            ));
+        }
+        for (name, value) in [
+            ("max_vel", self.teleop.max_vel),
+            ("default_increment", self.teleop.default_increment),
+            ("increment_step", self.teleop.increment_step),
+        ] {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(format!("teleop.{name} must not be negative, got {value}"));
+            }
+        }
+        if let Some((action, _)) = self.key_mapping.iter().find(|(_, key)| key.is_empty()) {
+            return Err(format!("key_mapping has no key for {action:?}"));
+        }
+        if let Some(topic) = self.topics().find(|topic| !is_topic_name(topic)) {
+            return Err(format!("{topic:?} is not a valid topic name"));
+        }
+        Ok(())
+    }
+
+    fn topics(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.teleop.cmd_vel_topic)
+            .chain(self.map_topics.iter().map(|t| &t.topic))
+            .chain(self.laser_topics.iter().map(|t| &t.topic))
+            .chain(self.marker_topics.iter().map(|t| &t.topic))
+            .chain(self.image_topics.iter().map(|t| &t.topic))
+            .chain(self.marker_array_topics.iter().map(|t| &t.topic))
+            .chain(self.path_topics.iter().map(|t| &t.topic))
+            .chain(self.pointcloud2_topics.iter().map(|t| &t.topic))
+            .chain(self.polygon_stamped_topics.iter().map(|t| &t.topic))
+            .chain(self.pose_array_topics.iter().map(|t| &t.topic))
+            .chain(self.pose_stamped_topics.iter().map(|t| &t.topic))
+            .chain(self.send_pose_topics.iter().map(|t| &t.topic))
+    }
 }
 
 impl Default for TermvizConfig {
@@ -472,7 +577,11 @@ impl Default for TermvizConfig {
 /// 2. from the default user config path, if it exists;
 /// 3. from the default global config path, if it exists;
 /// 4. or with default values.
-pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy::ConfyError> {
+///
+/// Also returns the path where changes to the config must be saved.
+pub fn get_config(
+    custom_path: Option<&PathBuf>,
+) -> Result<(TermvizConfig, PathBuf), Box<dyn Error>> {
     let default_path = PathBuf::from(DEFAULT_PATH);
     let user_path = confy::get_configuration_file_path("termviz", "termviz")?;
 
@@ -484,13 +593,15 @@ pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy:
         }
     });
 
-    let cfg = if load_config_path.exists() {
+    let cfg: TermvizConfig = if load_config_path.exists() {
         println!("Loading config from: {:?}", load_config_path);
         confy::load_path(&load_config_path)?
     } else {
         println!("No config found at {:?}, using defaults.", load_config_path);
         TermvizConfig::default()
     };
+    cfg.validate()
+        .map_err(|e| format!("Invalid config {:?}: {}", load_config_path, e))?;
 
     // Always update user config, unless a custom path was used.
     if custom_path.is_none() {
@@ -499,5 +610,5 @@ pub fn get_config(custom_path: Option<&PathBuf>) -> Result<TermvizConfig, confy:
             Err(e) => println!("Error updating config at user path: {:?}", e),
         }
     }
-    Ok(cfg)
+    Ok((cfg, custom_path.cloned().unwrap_or(user_path)))
 }

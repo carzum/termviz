@@ -12,16 +12,24 @@ use nalgebra::base::Vector3;
 use nalgebra::geometry::Isometry3;
 use std::collections::HashMap;
 use std::f64::consts::PI;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use nalgebra::geometry::Point3;
 
-use tui::style::Color;
-use tui::widgets::canvas::Line;
+use ratatui::style::Color;
+use ratatui::widgets::canvas::Line;
 
 struct TermvizMarker {
     pub lines: Vec<Line>,
-    pub id: i32,
+    /// None if the marker stays until it is deleted.
+    pub expires_at: Option<Instant>,
+}
+
+impl TermvizMarker {
+    fn is_alive(&self) -> bool {
+        self.expires_at.map_or(true, |time| Instant::now() < time)
+    }
 }
 
 /// Creates a list of lines from N line strips.
@@ -63,7 +71,7 @@ fn from_point_strips(strips: &Vec<Vec<Point3<f64>>>, color: &Color) -> Vec<Line>
 fn parse_cube(
     dimension: &types::Vector3,
     offset: &types::Point,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let angles = iso.rotation.euler_angles();
@@ -184,7 +192,7 @@ fn parse_cube(
 
 fn parse_arrow_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let lines = match msg.points.len() {
@@ -279,7 +287,7 @@ fn parse_arrow_msg(
 
 fn parse_cube_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let center_offset_msg = msg.points.get(0);
@@ -300,7 +308,7 @@ fn parse_cube_msg(
 
 fn parse_cube_list_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
@@ -314,7 +322,7 @@ fn parse_cube_list_msg(
 
 fn parse_points_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     return parse_cube_list_msg(msg, color, iso);
@@ -322,7 +330,7 @@ fn parse_points_msg(
 
 fn parse_line_strip_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let mut points: Vec<Point3<f64>> = Vec::new();
@@ -336,17 +344,18 @@ fn parse_line_strip_msg(
 
 fn parse_line_list_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
 
-    let mut point_it = msg.points.iter();
-    let mut color_it = msg.colors.iter();
+    // The colors come in pairs too, but I currently don't see the necessity to implement gradients.
+    let mut color_it = msg.colors.iter().step_by(2);
 
-    while let Some(msg_p1) = point_it.next() {
-        let msg_color = color_it.next();
-        let local_color = match msg_color {
+    // An odd last point has no partner, so it is ignored.
+    for pair in msg.points.chunks_exact(2) {
+        let (msg_p1, msg_p2) = (&pair[0], &pair[1]);
+        let local_color = match color_it.next() {
             Some(x) => Color::Rgb(
                 (x.r * 255.0) as u8,
                 (x.g * 255.0) as u8,
@@ -354,10 +363,8 @@ fn parse_line_list_msg(
             ),
             None => *color,
         };
-        color_it.next(); // these come in pairs, but I currently don't see the necessity to implement gradients
 
         let p1 = iso.transform_point(&Point3::new(msg_p1.x, msg_p1.y, msg_p1.z));
-        let msg_p2 = point_it.next().expect("Malformed message.");
         let p2 = iso.transform_point(&Point3::new(msg_p2.x, msg_p2.y, msg_p2.z));
 
         lines.push(Line {
@@ -373,7 +380,7 @@ fn parse_line_list_msg(
 
 fn parse_sphere_msg(
     msg: &types::Marker,
-    color: &tui::style::Color,
+    color: &ratatui::style::Color,
     iso: &Isometry3<f64>,
 ) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
@@ -502,20 +509,20 @@ fn parse_marker_msg(msg: &types::Marker, tf: &types::Transform) -> TermvizMarker
         _ => Vec::new(),
     };
 
+    let lifetime = msg.lifetime.to_std().filter(|time| !time.is_zero());
     TermvizMarker {
         lines: res,
-        id: msg.id,
+        expires_at: lifetime.and_then(|time| Instant::now().checked_add(time)),
     }
 }
 
-/// Class that holds all the markers currently active.
+/// Class that holds all the markers of one topic that are currently active.
 ///
-/// The markers are ordered in a double dictionary, which allows to manage namespaces.
-/// Each namespace has its own set of IDs. This structure allows to have markers with
-/// same IDs on different namespaces. Note that this class should be shared by all
-/// publishers such that they can be managed globally.
+/// The key is the namespace and the ID, so markers with the same ID can exist in different
+/// namespaces. As in RViz, each topic has its own markers: a DELETEALL on one topic does not
+/// remove the markers of another one.
 struct TermvizMarkerContainer {
-    markers: HashMap<String, HashMap<i32, TermvizMarker>>,
+    markers: HashMap<(String, i32), TermvizMarker>,
     static_frame: String,
     tf: Arc<dyn TfClient>,
 }
@@ -523,201 +530,79 @@ struct TermvizMarkerContainer {
 impl TermvizMarkerContainer {
     pub fn new(tf: Arc<dyn TfClient>, static_frame: String) -> TermvizMarkerContainer {
         Self {
-            markers: HashMap::<String, HashMap<i32, TermvizMarker>>::new(),
-            static_frame: static_frame,
+            markers: HashMap::new(),
+            static_frame,
             tf,
         }
     }
 
+    /// Applies the action of a marker message.
+    fn handle_marker(&mut self, marker: &types::Marker) {
+        match marker.action {
+            types::Marker::ADD => self.add_marker(marker),
+            types::Marker::DELETE => {
+                self.markers.remove(&(marker.ns.clone(), marker.id));
+            }
+            types::Marker::DELETEALL => self.markers.clear(),
+            _ => (),
+        }
+    }
+
     fn add_marker(&mut self, marker: &types::Marker) {
-        let transform = &self.tf.lookup_transform(
+        self.markers.retain(|_, marker| marker.is_alive());
+        if let Ok(transform) = self.tf.lookup_transform(
             &marker.header.frame_id,
-            &self.static_frame.clone(),
+            &self.static_frame,
             marker.header.stamp,
-        );
-        match &transform {
-            Ok(transform) => transform,
-            Err(_e) => return,
-        };
+        ) {
+            self.markers.insert(
+                (marker.ns.clone(), marker.id),
+                parse_marker_msg(marker, &transform.transform),
+            );
+        }
+    }
 
+    fn get_lines(&self) -> Vec<Line> {
         self.markers
-            .entry(marker.ns.clone())
-            .and_modify(|namespace| {
-                let res = parse_marker_msg(&marker, &transform.as_ref().unwrap().transform);
-                namespace.insert(res.id, res);
-            })
-            .or_insert_with(|| {
-                let res = parse_marker_msg(&marker, &transform.as_ref().unwrap().transform);
-                let mut namespace = HashMap::<i32, TermvizMarker>::new();
-                namespace.insert(res.id, res);
-                namespace
-            });
-    }
-
-    fn delete_marker(&mut self, marker_ns: String, marker_id: i32) {
-        self.markers.entry(marker_ns).and_modify(|namespace| {
-            namespace.remove(&marker_id);
-        });
-    }
-
-    fn clear(&mut self) {
-        self.markers.clear();
-    }
-
-    fn clear_namespace(&mut self, marker_ns: String) -> Vec<i32> {
-        let mut res = Vec::new();
-        self.markers.entry(marker_ns).and_modify(|namespace| {
-            for marker in namespace.values() {
-                res.push(marker.id);
-            }
-            namespace.clear();
-        });
-        res
-    }
-
-    fn get_lines(&self) -> Vec<Line> {
-        let mut res = Vec::<Line>::new();
-        for namespace in self.markers.values() {
-            for marker in namespace.values() {
-                res.extend(marker.lines.to_vec());
-            }
-        }
-        res
-    }
-}
-
-/// Class that handles the lifecycle of the markers.
-///
-/// Markers that provide a lifecycle (i.e. not 0) need to be deleted from the container
-/// once the lifecycle is reached. To do this we add another container which has a timer.
-/// The timer collects jobs after a delay to delete markers from the markers container.
-///
-/// Because the timer uses guards, we also need to store them which is done with a dict
-/// and a list. A repeated task is given to the timer to consume the list of deleted
-/// marker and free the guards.
-struct MarkersLifecycle {
-    markers_container: Arc<RwLock<TermvizMarkerContainer>>,
-    deleted_markers: Arc<Mutex<Vec<(String, i32)>>>,
-    guards: Arc<Mutex<HashMap<(String, i32), timer::Guard>>>,
-    timer: Arc<Mutex<timer::Timer>>,
-    #[allow(dead_code)] // because the guard is never used but must be kept
-    cleaner_guard: timer::Guard,
-}
-
-impl MarkersLifecycle {
-    pub fn new(marker_container: TermvizMarkerContainer) -> MarkersLifecycle {
-        let timer = Arc::new(Mutex::new(timer::Timer::new()));
-        let deleted_markers = Arc::new(Mutex::new(Vec::<(String, i32)>::new()));
-        let guards = Arc::new(Mutex::new(HashMap::<(String, i32), timer::Guard>::new()));
-
-        let clean_job_delete_markers_ref = deleted_markers.clone();
-        let clean_job_guards_ref = guards.clone();
-
-        let guard =
-            timer
-                .lock()
-                .unwrap()
-                .schedule_repeating(chrono::Duration::seconds(5), move || {
-                    // every 5s clear the guards that outlived their markers
-                    let mut clean_job_delete_markers = clean_job_delete_markers_ref.lock().unwrap();
-                    let mut clean_job_guards = clean_job_guards_ref.lock().unwrap();
-                    for key in clean_job_delete_markers.iter() {
-                        clean_job_guards.remove(key);
-                    }
-                    clean_job_delete_markers.clear();
-                });
-
-        Self {
-            markers_container: Arc::new(RwLock::new(marker_container)),
-            deleted_markers: deleted_markers,
-            guards: guards,
-            timer: timer,
-            cleaner_guard: guard,
-        }
-    }
-
-    fn add_marker(&mut self, marker: &types::Marker) {
-        self.markers_container.write().unwrap().add_marker(marker);
-
-        // Handle marker lifecycle
-        if marker.lifetime.sec == 0 && marker.lifetime.nsec == 0 {
-            return;
-        }
-
-        let markers_container_ref = self.markers_container.clone();
-
-        let chrono_delay = chrono::Duration::seconds(marker.lifetime.sec as i64)
-            + chrono::Duration::nanoseconds(marker.lifetime.nsec as i64);
-
-        let marker_info = (marker.ns.clone(), marker.id);
-
-        let guard_ = self
-            .timer
-            .lock()
-            .unwrap()
-            .schedule_with_delay(chrono_delay, move || {
-                let mut mc = markers_container_ref.write().unwrap();
-                mc.delete_marker(marker_info.0.clone(), marker_info.1);
-            });
-
-        let mut guards_ref = self.guards.lock().unwrap();
-        guards_ref.insert((marker.ns.clone(), marker.id), guard_);
-    }
-
-    fn delete_marker(&mut self, marker_ns: String, marker_id: i32) {
-        self.markers_container
-            .write()
-            .unwrap()
-            .delete_marker(marker_ns.clone(), marker_id);
-        self.deleted_markers
-            .lock()
-            .unwrap()
-            .push((marker_ns, marker_id));
-    }
-
-    fn clear(&mut self) {
-        // loose the guards if any, to cancel the timer tasks
-        self.deleted_markers.lock().unwrap().clear();
-        self.guards.lock().unwrap().clear();
-
-        self.markers_container.write().unwrap().clear();
-    }
-
-    fn clear_namespace(&mut self, marker_ns: String) {
-        let removed_ids = self
-            .markers_container
-            .write()
-            .unwrap()
-            .clear_namespace(marker_ns.clone());
-
-        // schedule deletion of the cleared markers
-        let mut deleted_markers = self.deleted_markers.lock().unwrap();
-        deleted_markers.extend(removed_ids.iter().map(|&id| (marker_ns.clone(), id)));
-    }
-
-    fn get_lines(&self) -> Vec<Line> {
-        self.markers_container.write().unwrap().get_lines()
+            .values()
+            .filter(|marker| marker.is_alive())
+            .flat_map(|marker| marker.lines.iter().cloned())
+            .collect()
     }
 }
 
 pub struct MarkersListener {
-    markers_lifecycle: Arc<RwLock<MarkersLifecycle>>,
+    tf: Arc<dyn TfClient>,
+    static_frame: String,
+    containers: Vec<Arc<RwLock<TermvizMarkerContainer>>>,
     subscribers: Vec<ros::SubscriptionHandle>,
 }
 
 impl MarkersListener {
     pub fn new(tf: Arc<dyn TfClient>, static_frame: String) -> MarkersListener {
-        let marker_container = TermvizMarkerContainer::new(tf, static_frame);
         Self {
-            markers_lifecycle: Arc::new(RwLock::new(MarkersLifecycle::new(marker_container))),
+            tf,
+            static_frame,
+            containers: Vec::new(),
             subscribers: Vec::new(),
         }
     }
 
+    fn add_container(&mut self) -> Arc<RwLock<TermvizMarkerContainer>> {
+        let container = Arc::new(RwLock::new(TermvizMarkerContainer::new(
+            self.tf.clone(),
+            self.static_frame.clone(),
+        )));
+        self.containers.push(container.clone());
+        container
+    }
+
     /// Gets all the lines currently active, to render.
     pub fn get_lines(&self) -> Vec<Line> {
-        let markers_container_ref = self.markers_lifecycle.read().unwrap();
-        markers_container_ref.get_lines()
+        self.containers
+            .iter()
+            .flat_map(|container| container.read().unwrap().get_lines())
+            .collect()
     }
 
     /// Adds a subscriber for a marker topic.
@@ -725,17 +610,9 @@ impl MarkersListener {
     /// # Arguments
     /// - `config`: Configuration containing the topic name.
     pub fn add_marker_listener(&mut self, config: &ListenerConfig) {
-        let markers_container_ref = self.markers_lifecycle.clone();
-
+        let container = self.add_container();
         let sub = ros::subscribe_marker(&config.topic, 2, move |msg: types::Marker| {
-            let mut markers_container = markers_container_ref.write().unwrap();
-
-            match msg.action {
-                types::Marker::ADD => markers_container.add_marker(&msg),
-                types::Marker::DELETE => markers_container.delete_marker(msg.ns.clone(), msg.id),
-                types::Marker::DELETEALL => markers_container.clear(),
-                _ => return,
-            }
+            container.write().unwrap().handle_marker(&msg);
         })
         .unwrap();
 
@@ -747,26 +624,85 @@ impl MarkersListener {
     /// # Arguments
     /// * `config` - Configuration containing the topic.
     pub fn add_marker_array_listener(&mut self, config: &ListenerConfig) {
-        let markers_container_ref = self.markers_lifecycle.clone();
-
+        let container = self.add_container();
         let sub = ros::subscribe_marker_array(&config.topic, 2, move |msg: types::MarkerArray| {
-            let mut markers_container = markers_container_ref.write().unwrap();
-
-            for marker in msg.markers {
-                match marker.action {
-                    types::Marker::ADD => markers_container.add_marker(&marker),
-                    types::Marker::DELETE => {
-                        markers_container.delete_marker(marker.ns.clone(), marker.id)
-                    }
-                    types::Marker::DELETEALL => {
-                        markers_container.clear_namespace(marker.ns.clone())
-                    }
-                    _ => continue,
-                }
+            let mut container = container.write().unwrap();
+            for marker in &msg.markers {
+                container.handle_marker(marker);
             }
         })
         .unwrap();
 
         self.subscribers.push(sub);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_modes::viewport::tests::tf_at;
+    use std::{thread::sleep, time::Duration};
+
+    fn container() -> TermvizMarkerContainer {
+        TermvizMarkerContainer::new(tf_at(0.0, 0.0), "map".to_string())
+    }
+
+    fn cube(id: i32, lifetime_ms: u32) -> types::Marker {
+        let mut marker = types::Marker {
+            ns: "test".to_string(),
+            id,
+            type_: types::Marker::CUBE,
+            ..Default::default()
+        };
+        marker.pose.orientation.w = 1.0;
+        marker.lifetime.nsec = lifetime_ms * 1_000_000;
+        marker
+    }
+
+    fn with_action(action: i32) -> types::Marker {
+        types::Marker {
+            action,
+            ..cube(1, 0)
+        }
+    }
+
+    #[test]
+    fn the_last_message_decides_the_lifetime() {
+        let mut markers = container();
+        markers.handle_marker(&cube(1, 20)); // replaced by a permanent one
+        markers.handle_marker(&cube(1, 0));
+        markers.handle_marker(&cube(2, 20)); // deleted and added again
+        markers.handle_marker(&types::Marker {
+            action: types::Marker::DELETE,
+            ..cube(2, 0)
+        });
+        markers.handle_marker(&cube(2, 20));
+        assert_eq!(markers.get_lines().len(), 8);
+        sleep(Duration::from_millis(40));
+        assert_eq!(markers.get_lines().len(), 4);
+        markers.handle_marker(&cube(3, 0));
+        assert_eq!(markers.markers.len(), 2, "expired markers must be freed");
+    }
+
+    #[test]
+    fn delete_all_ignores_the_namespace() {
+        let mut markers = container();
+        markers.handle_marker(&cube(1, 0));
+        markers.handle_marker(&types::Marker {
+            ns: String::new(),
+            ..with_action(types::Marker::DELETEALL)
+        });
+        assert!(markers.get_lines().is_empty());
+    }
+
+    #[test]
+    fn odd_line_list_draws_the_complete_lines() {
+        let mut markers = container();
+        markers.handle_marker(&types::Marker {
+            type_: types::Marker::LINE_LIST,
+            points: vec![types::Point::default(); 3],
+            ..cube(1, 0)
+        });
+        assert_eq!(markers.get_lines().len(), 1);
     }
 }

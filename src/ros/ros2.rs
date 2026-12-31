@@ -1,13 +1,11 @@
-use crate::ros::tf::{TfClient, TfError};
+use crate::ros::tf::{TfBuffer, TfClient};
 use crate::ros::types::*;
 use futures::StreamExt;
-use nalgebra::geometry::{Isometry3, Quaternion as NaQuaternion, Translation3, UnitQuaternion};
 use serde::de::DeserializeOwned;
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
 pub struct Ros2Runtime {
     node: Arc<Mutex<r2r::Node>>,
@@ -23,7 +21,7 @@ impl Ros2Runtime {
         let node = Arc::new(Mutex::new(node));
 
         let tf = Arc::new(TfBuffer::new());
-        tf.clone().start(node.clone())?;
+        start_tf(tf.clone(), &node)?;
 
         let spinner_running = Arc::new(AtomicBool::new(true));
         let spinner = Some(start_spinner(node.clone(), spinner_running.clone()));
@@ -50,7 +48,12 @@ impl Ros2Runtime {
         match node.get_topic_names_and_types() {
             Ok(map) => map
                 .into_iter()
-                .flat_map(|(name, types)| types.into_iter().map(move |t| (name.clone(), t.clone())))
+                .flat_map(|(name, types)| {
+                    // The rest of termviz uses the ROS 1 spelling, without `/msg/`.
+                    types
+                        .into_iter()
+                        .map(move |t| (name.clone(), t.replace("/msg/", "/")))
+                })
                 .collect(),
             Err(_) => Vec::new(),
         }
@@ -214,7 +217,14 @@ impl Drop for Ros2Runtime {
 }
 
 pub struct SubscriptionHandle {
-    _join: tokio::task::JoinHandle<()>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SubscriptionHandle {
+    /// Ends the task. r2r then closes the subscription when the next message arrives.
+    fn drop(&mut self) {
+        self.join.abort();
+    }
 }
 
 fn time_from_ros2(t: r2r::builtin_interfaces::msg::Time) -> Time {
@@ -270,162 +280,73 @@ fn transform_from_ros2(t: r2r::geometry_msgs::msg::Transform) -> Transform {
     }
 }
 
-fn isometry_from_transform(tf: &Transform) -> Isometry3<f64> {
-    let tra = Translation3::new(tf.translation.x, tf.translation.y, tf.translation.z);
-    let rot = UnitQuaternion::new_normalize(NaQuaternion::new(
-        tf.rotation.w,
-        tf.rotation.x,
-        tf.rotation.y,
-        tf.rotation.z,
-    ));
-    Isometry3::from_parts(tra, rot)
-}
-
 fn default_qos() -> r2r::QosProfile {
     // Use the default (volatile) QoS for most dynamic topics. Transient-local
     // durability is applied explicitly where needed (e.g. maps, /tf_static).
     r2r::QosProfile::default()
 }
 
+/// Sensor drivers often publish as best effort. A best-effort subscription receives those
+/// messages, and also the ones of reliable publishers.
+fn sensor_qos() -> r2r::QosProfile {
+    r2r::QosProfile::sensor_data()
+}
+
 fn start_spinner(node: Arc<Mutex<r2r::Node>>, running: Arc<AtomicBool>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while running.load(Ordering::Relaxed) {
             match node.lock() {
-                Ok(mut node) => node.spin_once(StdDuration::from_millis(20)),
+                Ok(mut node) => node.spin_once(StdDuration::from_millis(10)),
                 Err(_) => break,
             }
+            // Without this pause, the UI thread can wait for the lock for a second or more.
+            thread::sleep(StdDuration::from_millis(1));
         }
     })
 }
 
-pub struct TfBuffer {
-    // stores transform that maps from `child` -> `parent`
-    edges: RwLock<HashMap<(String, String), Isometry3<f64>>>,
+/// Feeds the buffer from `/tf` and `/tf_static`.
+fn start_tf(
+    buffer: Arc<TfBuffer>,
+    node: &Mutex<r2r::Node>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut node = node.lock().unwrap();
+    let mut tf_sub =
+        node.subscribe::<r2r::tf2_msgs::msg::TFMessage>("/tf", r2r::QosProfile::default())?;
+    let mut tf_static_sub = node.subscribe::<r2r::tf2_msgs::msg::TFMessage>(
+        "/tf_static",
+        r2r::QosProfile::transient_local(r2r::QosProfile::default()),
+    )?;
+
+    let buffer_tf = buffer.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = tf_sub.next().await {
+            ingest_tf_message(&buffer_tf, msg, Some(Instant::now()));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(msg) = tf_static_sub.next().await {
+            ingest_tf_message(&buffer, msg, None);
+        }
+    });
+    Ok(())
 }
 
-impl TfBuffer {
-    pub fn new() -> Self {
-        Self {
-            edges: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub fn start(
-        self: Arc<Self>,
-        node: Arc<Mutex<r2r::Node>>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut node = node.lock().unwrap();
-        let mut tf_sub =
-            node.subscribe::<r2r::tf2_msgs::msg::TFMessage>("/tf", r2r::QosProfile::default())?;
-        let mut tf_static_sub = node.subscribe::<r2r::tf2_msgs::msg::TFMessage>(
-            "/tf_static",
-            r2r::QosProfile::transient_local(r2r::QosProfile::default()),
-        )?;
-
-        let buffer_tf = self.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = tf_sub.next().await {
-                buffer_tf.ingest_tf_message(msg);
-            }
-        });
-
-        let buffer_tf_static = self.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = tf_static_sub.next().await {
-                buffer_tf_static.ingest_tf_message(msg);
-            }
-        });
-
-        Ok(())
-    }
-
-    fn ingest_tf_message(&self, msg: r2r::tf2_msgs::msg::TFMessage) {
-        let mut edges = self.edges.write().unwrap();
-        for ts in msg.transforms {
-            let parent = ts.header.frame_id;
-            let child = ts.child_frame_id;
-            let iso = isometry_from_transform(&transform_from_ros2(ts.transform));
-            edges.insert((parent, child), iso);
-        }
-    }
-
-    fn lookup_iso(&self, target: &str, source: &str) -> Option<Isometry3<f64>> {
-        if target == source {
-            return Some(Isometry3::identity());
-        }
-
-        let edges = self.edges.read().unwrap();
-        let mut visited: HashMap<String, Isometry3<f64>> = HashMap::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-
-        visited.insert(source.to_string(), Isometry3::identity());
-        queue.push_back(source.to_string());
-
-        while let Some(current) = queue.pop_front() {
-            let current_to_target = visited.get(&current).cloned().unwrap();
-
-            // direct edge: parent <- child (child->parent)
-            for ((parent, child), iso_child_to_parent) in edges.iter() {
-                if child == &current {
-                    // move current(child) -> parent
-                    if !visited.contains_key(parent) {
-                        visited.insert(parent.clone(), iso_child_to_parent * current_to_target);
-                        queue.push_back(parent.clone());
-                    }
-                }
-                if parent == &current {
-                    // move current(parent) -> child (need inverse)
-                    if !visited.contains_key(child) {
-                        let inv = iso_child_to_parent.inverse();
-                        visited.insert(child.clone(), inv * current_to_target);
-                        queue.push_back(child.clone());
-                    }
-                }
-            }
-
-            if let Some(result) = visited.get(target) {
-                return Some(*result);
-            }
-        }
-
-        None
-    }
-}
-
-impl TfClient for TfBuffer {
-    fn lookup_transform(
-        &self,
-        target_frame: &str,
-        source_frame: &str,
-        _time: Time,
-    ) -> Result<TransformStamped, TfError> {
-        let iso = self
-            .lookup_iso(target_frame, source_frame)
-            .ok_or_else(|| TfError(format!("No transform {source_frame} -> {target_frame}")))?;
-
-        // Convert isometry back to Transform
-        let t = iso.translation.vector;
-        let q = iso.rotation.quaternion();
-
-        Ok(TransformStamped {
-            parent_frame: target_frame.to_string(),
-            child_frame: source_frame.to_string(),
-            stamp: Time::zero(),
-            transform: Transform {
-                translation: Vector3 {
-                    x: t.x,
-                    y: t.y,
-                    z: t.z,
-                },
-                rotation: Quaternion {
-                    x: q.i,
-                    y: q.j,
-                    z: q.k,
-                    w: q.w,
-                },
-            },
-        })
-    }
+fn ingest_tf_message(
+    buffer: &TfBuffer,
+    msg: r2r::tf2_msgs::msg::TFMessage,
+    received_at: Option<Instant>,
+) {
+    buffer.insert(
+        msg.transforms.into_iter().map(|ts| {
+            (
+                ts.header.frame_id,
+                ts.child_frame_id,
+                transform_from_ros2(ts.transform),
+            )
+        }),
+        received_at,
+    );
 }
 
 pub fn subscribe_laserscan(
@@ -434,7 +355,7 @@ pub fn subscribe_laserscan(
     callback: impl Fn(LaserScan) + Send + 'static,
 ) -> Result<SubscriptionHandle, Box<dyn std::error::Error>> {
     let mut node = node.lock().unwrap();
-    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::LaserScan>(topic, default_qos())?;
+    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::LaserScan>(topic, sensor_qos())?;
     let join = tokio::spawn(async move {
         while let Some(scan) = sub.next().await {
             callback(LaserScan {
@@ -446,7 +367,7 @@ pub fn subscribe_laserscan(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_occupancy_grid(
@@ -454,12 +375,15 @@ pub fn subscribe_occupancy_grid(
     topic: &str,
     callback: impl Fn(OccupancyGrid) + Send + 'static,
 ) -> Result<SubscriptionHandle, Box<dyn std::error::Error>> {
-    // Use default (volatile) QoS for bag playback compatibility. Transient-local
-    // durability can be enabled explicitly when connecting to live latched map
-    // publishers.
-    let qos = default_qos();
     let mut node = node.lock().unwrap();
-    let mut sub = node.subscribe::<r2r::nav_msgs::msg::OccupancyGrid>(topic, qos)?;
+    // Map servers publish once and keep the map for late subscribers. Only a transient-local
+    // subscription receives it, but that one ignores volatile publishers such as a played bag.
+    let latched = node.subscribe::<r2r::nav_msgs::msg::OccupancyGrid>(
+        topic,
+        r2r::QosProfile::transient_local(default_qos()),
+    )?;
+    let volatile = node.subscribe::<r2r::nav_msgs::msg::OccupancyGrid>(topic, default_qos())?;
+    let mut sub = futures::stream::select(latched, volatile);
     let join = tokio::spawn(async move {
         while let Some(map) = sub.next().await {
             callback(OccupancyGrid {
@@ -474,7 +398,7 @@ pub fn subscribe_occupancy_grid(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_pointcloud2(
@@ -483,7 +407,7 @@ pub fn subscribe_pointcloud2(
     callback: impl Fn(PointCloud2) + Send + 'static,
 ) -> Result<SubscriptionHandle, Box<dyn std::error::Error>> {
     let mut node = node.lock().unwrap();
-    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::PointCloud2>(topic, default_qos())?;
+    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::PointCloud2>(topic, sensor_qos())?;
     let join = tokio::spawn(async move {
         while let Some(cloud) = sub.next().await {
             callback(PointCloud2 {
@@ -504,7 +428,7 @@ pub fn subscribe_pointcloud2(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_polygon_stamped(
@@ -534,7 +458,7 @@ pub fn subscribe_polygon_stamped(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_image(
@@ -543,7 +467,7 @@ pub fn subscribe_image(
     callback: impl Fn(Image) + Send + 'static,
 ) -> Result<SubscriptionHandle, Box<dyn std::error::Error>> {
     let mut node = node.lock().unwrap();
-    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::Image>(topic, default_qos())?;
+    let mut sub = node.subscribe::<r2r::sensor_msgs::msg::Image>(topic, sensor_qos())?;
     let join = tokio::spawn(async move {
         while let Some(img) = sub.next().await {
             callback(Image {
@@ -556,7 +480,7 @@ pub fn subscribe_image(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 fn marker_from_ros2(m: r2r::visualization_msgs::msg::Marker) -> Marker {
@@ -613,7 +537,7 @@ pub fn subscribe_marker(
             callback(marker_from_ros2(m));
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_marker_array(
@@ -631,7 +555,7 @@ pub fn subscribe_marker_array(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_pose_stamped(
@@ -649,7 +573,7 @@ pub fn subscribe_pose_stamped(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_pose_array(
@@ -667,7 +591,7 @@ pub fn subscribe_pose_array(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
 pub fn subscribe_path(
@@ -692,9 +616,10 @@ pub fn subscribe_path(
             });
         }
     });
-    Ok(SubscriptionHandle { _join: join })
+    Ok(SubscriptionHandle { join })
 }
 
+#[derive(Clone)]
 pub struct TwistPublisher {
     inner: r2r::Publisher<r2r::geometry_msgs::msg::Twist>,
 }
@@ -817,4 +742,65 @@ pub fn send_pose_with_cov_stamped(
         p
     };
     let _ = pub_.inner.publish(&m);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < StdDuration::from_secs(10), "no {what}");
+            thread::sleep(StdDuration::from_millis(20));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receives_latched_and_best_effort_topics() {
+        let runtime = Ros2Runtime::init("termviz_test").unwrap();
+        let context = r2r::Context::create().unwrap();
+        let mut other = r2r::Node::create(context, "termviz_test_publisher", "").unwrap();
+
+        // The map is published once, before the subscription exists.
+        let latched = r2r::QosProfile::transient_local(r2r::QosProfile::default());
+        let map_pub = other
+            .create_publisher::<r2r::nav_msgs::msg::OccupancyGrid>("/termviz_test/map", latched)
+            .unwrap();
+        map_pub.publish(&Default::default()).unwrap();
+        let (map_sender, map) = std::sync::mpsc::channel();
+        let _map_sub = runtime
+            .subscribe_occupancy_grid("/termviz_test/map", 1, move |_| {
+                let _ = map_sender.send(());
+            })
+            .unwrap();
+        wait_until("latched map", || map.try_recv().is_ok());
+
+        let scan_pub = other
+            .create_publisher::<r2r::sensor_msgs::msg::LaserScan>(
+                "/termviz_test/scan",
+                r2r::QosProfile::sensor_data(),
+            )
+            .unwrap();
+        let (scan_sender, scan) = std::sync::mpsc::channel();
+        let scan_sub = runtime
+            .subscribe_laserscan("/termviz_test/scan", 1, move |_| {
+                let _ = scan_sender.send(());
+            })
+            .unwrap();
+        wait_until("best-effort scan", || {
+            scan_pub.publish(&Default::default()).unwrap();
+            scan.try_recv().is_ok()
+        });
+        assert!(runtime.topics().contains(&(
+            "/termviz_test/scan".to_string(),
+            "sensor_msgs/LaserScan".to_string()
+        )));
+
+        drop(scan_sub);
+        wait_until("closed subscription", || {
+            scan_pub.publish(&Default::default()).unwrap();
+            scan_pub.get_inter_process_subscription_count().unwrap() == 0
+        });
+    }
 }

@@ -4,12 +4,12 @@ use crate::config::TermvizConfig;
 use crate::config::{ImageListenerConfig, ListenerConfig, ListenerConfigColor, PoseListenerConfig};
 use crate::ros;
 use rand::Rng;
-use tui::backend::Backend;
-use tui::layout::{Alignment, Constraint, Direction, Layout};
-use tui::style::{Color, Modifier, Style};
-use tui::text::{Span, Spans};
-use tui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
-use tui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Frame;
+use std::path::PathBuf;
 
 fn topic_manager_description() -> Vec<String> {
     vec!["Topic manager can enable and disable displayed topics".to_string()]
@@ -47,13 +47,15 @@ fn topic_manager_keymap() -> Vec<[String; 2]> {
 
 pub struct LazyTopicManager {
     config: Option<TermvizConfig>,
+    config_path: PathBuf,
     manager: Option<TopicManager>,
 }
 
 impl LazyTopicManager {
-    pub fn new(config: TermvizConfig) -> LazyTopicManager {
+    pub fn new(config: TermvizConfig, config_path: PathBuf) -> LazyTopicManager {
         LazyTopicManager {
             config: Some(config),
+            config_path,
             manager: None,
         }
     }
@@ -64,7 +66,7 @@ impl LazyTopicManager {
                 .config
                 .take()
                 .expect("topic manager config missing during initialization");
-            self.manager = Some(TopicManager::new(config));
+            self.manager = Some(TopicManager::new(config, self.config_path.clone()));
         }
         self.manager.as_mut().unwrap()
     }
@@ -91,6 +93,9 @@ impl SelectableTopics {
     // Select the next item. This will not be reflected until the widget is drawn in the
     // `Terminal::draw` callback using `Frame::render_stateful_widget`.
     pub fn next(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
         let i = match self.state.selected() {
             Some(i) => {
                 if i >= self.items.len() - 1 {
@@ -107,6 +112,9 @@ impl SelectableTopics {
     // Select the previous item. This will not be reflected until the widget is drawn in the
     // `Terminal::draw` callback using `Frame::render_stateful_widget`.
     pub fn previous(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
         let i = match self.state.selected() {
             Some(i) => {
                 if i == 0 {
@@ -148,12 +156,18 @@ pub struct TopicManager {
     availible_topics: SelectableTopics,
     selected_topics: SelectableTopics,
     config: TermvizConfig,
+    config_path: PathBuf,
     selection_mode: bool,
-    was_saved: bool,
+    save_result: Option<Result<(), String>>,
 }
 
 fn topic_type_pair(topic: &str, topic_type: &str) -> [String; 2] {
     [topic.to_string(), topic_type.to_string()]
+}
+
+/// The config usually omits the leading slash that ROS reports.
+fn is_same_topic(a: &[String; 2], b: &[String; 2]) -> bool {
+    a[1] == b[1] && a[0].trim_start_matches('/') == b[0].trim_start_matches('/')
 }
 
 fn active_topics_from_config(config: &TermvizConfig) -> Vec<[String; 2]> {
@@ -228,18 +242,43 @@ fn rebuild_config_from_selected_topics(
     config: &TermvizConfig,
     selected_topics: &[[String; 2]],
 ) -> TermvizConfig {
+    let already_active = active_topics_from_config(config);
+    let is_selected = |topic: &str, topic_type: &str| {
+        selected_topics.contains(&topic_type_pair(topic, topic_type))
+    };
+
+    // Topics that stay active keep their settings.
     let mut config = config.clone();
-    config.laser_topics.clear();
-    config.marker_array_topics.clear();
-    config.marker_topics.clear();
-    config.pose_stamped_topics.clear();
-    config.pose_array_topics.clear();
-    config.path_topics.clear();
-    config.image_topics.clear();
-    config.polygon_stamped_topics.clear();
+    config
+        .laser_topics
+        .retain(|t| is_selected(&t.topic, "sensor_msgs/LaserScan"));
+    config
+        .marker_array_topics
+        .retain(|t| is_selected(&t.topic, "visualization_msgs/MarkerArray"));
+    config
+        .marker_topics
+        .retain(|t| is_selected(&t.topic, "visualization_msgs/Marker"));
+    config
+        .pose_stamped_topics
+        .retain(|t| is_selected(&t.topic, "geometry_msgs/PoseStamped"));
+    config
+        .pose_array_topics
+        .retain(|t| is_selected(&t.topic, "geometry_msgs/PoseArray"));
+    config
+        .path_topics
+        .retain(|t| is_selected(&t.topic, "nav_msgs/Path"));
+    config
+        .image_topics
+        .retain(|t| is_selected(&t.topic, "sensor_msgs/Image"));
+    config
+        .polygon_stamped_topics
+        .retain(|t| is_selected(&t.topic, "geometry_msgs/PolygonStamped"));
 
     let mut rng = rand::thread_rng();
-    for topic in selected_topics {
+    for topic in selected_topics
+        .iter()
+        .filter(|t| !already_active.contains(t))
+    {
         match topic[1].as_str() {
             "sensor_msgs/LaserScan" => config.laser_topics.push(ListenerConfigColor {
                 topic: topic[0].clone(),
@@ -307,7 +346,7 @@ fn rebuild_config_from_selected_topics(
 }
 
 impl TopicManager {
-    pub fn new(config: TermvizConfig) -> TopicManager {
+    pub fn new(config: TermvizConfig, config_path: PathBuf) -> TopicManager {
         let config = config.clone();
         let all_active_topics = active_topics_from_config(&config);
         let supported_topic_types = supported_topic_types();
@@ -318,7 +357,7 @@ impl TopicManager {
             .into_iter()
             .map(|(name, datatype)| [name, datatype])
             .filter(|el| supported_topic_types.contains(&el[1].to_string()))
-            .filter(|el| !all_active_topics.contains(&el))
+            .filter(|el| !all_active_topics.iter().any(|a| is_same_topic(a, el)))
             .collect();
         supported_topics.sort();
 
@@ -331,7 +370,8 @@ impl TopicManager {
             selected_topics: SelectableTopics::new(all_active_topics),
             config: config,
             selection_mode: true,
-            was_saved: false,
+            save_result: None,
+            config_path,
         }
     }
 
@@ -353,9 +393,11 @@ impl TopicManager {
     pub fn save(&mut self) {
         let config = rebuild_config_from_selected_topics(&self.config, &self.selected_topics.items);
 
-        // Store and exit termviz
-        let _ = confy::store("termviz", "termviz", &(config));
-        self.was_saved = true
+        self.save_result =
+            Some(confy::store_path(&self.config_path, &config).map_err(|e| {
+                format!("Could not save the config to {:?}: {}", self.config_path, e)
+            }));
+        self.config = config;
     }
 }
 
@@ -402,13 +444,66 @@ mod tests {
         assert_eq!(config.image_topics[0].topic, "camera/image");
         assert_eq!(config.image_topics[0].rotation, 0);
     }
+
+    #[test]
+    fn save_keeps_the_settings_of_topics_that_stay_active() {
+        let config = config_with_image_topic();
+        let mut selected = active_topics_from_config(&config);
+        selected.retain(|t| t[1] != "sensor_msgs/LaserScan");
+        selected.push(topic_type_pair("/front/scan", "sensor_msgs/LaserScan"));
+
+        let saved = rebuild_config_from_selected_topics(&config, &selected);
+
+        assert_eq!(saved.image_topics[0].rotation, 270);
+        assert_eq!(saved.path_topics[0].style, "line");
+        assert_eq!(saved.laser_topics.len(), 1);
+        assert_eq!(saved.laser_topics[0].topic, "/front/scan");
+    }
+
+    fn manager(config_path: PathBuf) -> TopicManager {
+        TopicManager {
+            availible_topics: SelectableTopics::new(vec![]),
+            selected_topics: SelectableTopics::new(vec![]),
+            config: TermvizConfig::default(),
+            config_path,
+            selection_mode: true,
+            save_result: None,
+        }
+    }
+
+    #[test]
+    fn save_uses_the_given_path_and_reports_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.yml");
+        let mut ok = manager(path.clone());
+        ok.save();
+        assert_eq!(ok.save_result, Some(Ok(())));
+        let saved: TermvizConfig = confy::load_path(&path).unwrap();
+        assert!(saved.laser_topics.is_empty());
+
+        // The parent of this path is a file, so it cannot be created.
+        let mut failing = manager(path.join("config.yml"));
+        failing.save();
+        assert!(matches!(failing.save_result, Some(Err(_))));
+    }
+
+    #[test]
+    fn moving_in_an_empty_list_does_nothing() {
+        let mut topics = SelectableTopics::new(vec![]);
+        topics.state.select(Some(0));
+        topics.next();
+        topics.previous();
+        assert_eq!(topics.state.selected(), Some(0));
+    }
 }
 
-impl<B: Backend> BaseMode<B> for TopicManager {}
+impl BaseMode for TopicManager {}
 
 impl AppMode for TopicManager {
     fn run(&mut self) {}
-    fn reset(&mut self) {}
+    fn reset(&mut self) {
+        self.save_result = None;
+    }
     fn get_description(&self) -> Vec<String> {
         topic_manager_description()
     }
@@ -489,19 +584,19 @@ impl AppMode for LazyTopicManager {
     }
 }
 
-impl<B: Backend> Drawable<B> for LazyTopicManager {
-    fn draw(&self, f: &mut Frame<B>) {
+impl Drawable for LazyTopicManager {
+    fn draw(&self, f: &mut Frame) {
         if let Some(manager) = self.manager.as_ref() {
             manager.draw(f);
         }
     }
 }
 
-impl<B: Backend> BaseMode<B> for LazyTopicManager {}
+impl BaseMode for LazyTopicManager {}
 
-impl<B: Backend> Drawable<B> for TopicManager {
-    fn draw(&self, f: &mut Frame<B>) {
-        let title_text = vec![Spans::from(Span::styled(
+impl Drawable for TopicManager {
+    fn draw(&self, f: &mut Frame) {
+        let title_text = vec![Line::from(Span::styled(
             "Topic Manager",
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ))];
@@ -511,19 +606,19 @@ impl<B: Backend> Drawable<B> for TopicManager {
             .constraints(
                 [
                     Constraint::Length(3), // Title + 2 borders
-                    Constraint::Length(2),
+                    Constraint::Length(4),
                     Constraint::Min(1), // Table + header + space
                 ]
                 .as_ref(),
             )
-            .split(f.size());
+            .split(f.area());
         let title = Paragraph::new(title_text)
             .block(Block::default().borders(Borders::ALL))
             .style(Style::default().fg(Color::White))
             .alignment(Alignment::Center)
             .wrap(Wrap { trim: false });
 
-        if !self.was_saved {
+        if self.save_result.is_none() {
             let left_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .margin(1)
@@ -550,7 +645,7 @@ impl<B: Backend> Drawable<B> for TopicManager {
                 .selected_topics
                 .items
                 .iter()
-                .map(|i| ListItem::new(i[0].as_ref()))
+                .map(|i| ListItem::new(i[0].as_str()))
                 .collect();
             // The `List` widget is then built with those items.
             let selected_list = List::new(selected_items)
@@ -575,13 +670,15 @@ impl<B: Backend> Drawable<B> for TopicManager {
                 &mut self.selected_topics.state.clone(),
             );
         } else {
-            let user_info = Paragraph::new(Spans::from(Span::raw(
-                "Config has been saved, restart termviz to use it. \n Switch to any other mode to continue"
-            )))
-            .block(Block::default().borders(Borders::NONE))
-            .style(Style::default().fg(Color::White))
-            .alignment(Alignment::Center)
-            .wrap(Wrap { trim: false });
+            let message = match &self.save_result {
+                Some(Err(e)) => e.as_str(),
+                _ => "Config has been saved, restart termviz to use it. Switch to any other mode to continue",
+            };
+            let user_info = Paragraph::new(message)
+                .block(Block::default().borders(Borders::NONE))
+                .style(Style::default().fg(Color::White))
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: false });
             f.render_widget(user_info, areas[1]);
         }
     }

@@ -1,0 +1,25 @@
+[package]
+name = "xml-rpc"
+version = "0.1.0"
+edition = "2018"
+license = "MIT"
+description = "XML-RPC implementation in Rust, with a maintained HTTP client"
+publish = false
+
+[dependencies]
+base64 = "0.22.1"
+error-chain = "0.12.4"
+lazy_static = "1.5.0"
+regex = "1.11.1"
+rouille = { version = "3.6.2", default-features = false }
+serde = { version = "1.0.217", features = ["derive"] }
+serde-xml-rs = "0.6.0"
+ureq = { version = "3", default-features = false }
+url = "2.5"
+xml-rs = "0.8.25"
+
+[dev-dependencies]
+serde_bytes = "0.11.15"
+
+[lints.rust]
+unexpected_cfgs = "allow" # `error_chain!` tests for a cfg that Cargo does not know

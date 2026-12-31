@@ -5,8 +5,7 @@ use std::ffi::OsStr;
 use std::process::Command;
 use std::time::Duration;
 
-#[test]
-fn ctrl_c_stops_robot() {
+fn quit_stops_robot(quit: impl FnOnce(&mut support::PtyRun)) {
     if !support::integration_ros_enabled() {
         eprintln!("skipping: set TERMVIZ_IT_ROS=1 to enable ROS integration tests");
         return;
@@ -32,5 +31,17 @@ fn ctrl_c_stops_robot() {
     // `rostopic echo` needs a topic that exists, so it starts after termviz.
     let (_echo, velocities) = support::spawn_echo(echo).unwrap();
     run.send("2");
-    support::assert_quit_stops_robot(run, velocities, |run| run.send_ctrl_c());
+    support::assert_quit_stops_robot(run, velocities, quit);
+}
+
+#[test]
+fn ctrl_c_stops_robot() {
+    quit_stops_robot(|run| run.send_ctrl_c());
+}
+
+#[test]
+fn signals_stop_robot() {
+    for signal in ["-INT", "-HUP", "-TERM"] {
+        quit_stops_robot(|run| run.send_signal(signal));
+    }
 }

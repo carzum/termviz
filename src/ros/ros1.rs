@@ -12,7 +12,8 @@ pub struct Ros1Runtime {
 
 impl Ros1Runtime {
     pub fn init(name: &str) -> Result<Self, Box<dyn Error>> {
-        rosrust::init(name);
+        // Without `false`, rosrust swallows SIGINT and termviz cannot react to it.
+        rosrust::try_init_with_options(name, false)?;
         let tf = Arc::new(TfBuffer::new());
         let _tf_subscribers = [
             subscribe_tf(tf.clone(), "tf", false)?,

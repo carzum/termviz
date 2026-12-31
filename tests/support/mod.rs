@@ -292,6 +292,12 @@ impl PtyRun {
         self.send("\u{3}");
     }
 
+    pub fn send_signal(&mut self, signal: &str) {
+        let pid = self.child.process_id().unwrap().to_string();
+        let status = Command::new("kill").args([signal, &pid]).status().unwrap();
+        assert!(status.success());
+    }
+
     pub fn wait_with_timeout(&mut self, timeout: Duration) -> Option<portable_pty::ExitStatus> {
         let start = Instant::now();
         while start.elapsed() < timeout {

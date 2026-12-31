@@ -132,12 +132,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // Ctrl+C is a normal key in the UI, but a SIGINT until the terminal is in raw mode.
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+
     println!("Initiating terminal");
 
     let rate = Duration::from_millis(1000 / conf.target_framerate as u64);
-
-    let mut hangup = signal(SignalKind::hangup())?;
-    let mut terminate = signal(SignalKind::terminate())?;
 
     // Dropping the app stops a moving robot, whichever way this function ends.
     let mut running_app = app::App::new(tf.clone(), conf, config_path);
@@ -149,6 +151,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let result: Result<(), Box<dyn Error>> = loop {
         tokio::select! {
             _ = tokio::time::sleep(rate) => (),
+            _ = interrupt.recv() => break Ok(()),
             _ = hangup.recv() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             maybe_event = reader.next() => match maybe_event {

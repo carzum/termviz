@@ -39,14 +39,9 @@ fn ctrl_c_stops_robot() {
 
 #[test]
 #[serial]
-fn lost_terminal_stops_robot() {
+fn signals_stop_robot() {
     // The kernel sends SIGHUP when an SSH session ends.
-    quit_stops_robot("62", |run| {
-        let pid = run.child.process_id().unwrap().to_string();
-        assert!(Command::new("kill")
-            .args(["-HUP", &pid])
-            .status()
-            .unwrap()
-            .success());
-    });
+    for (domain_id, signal) in [("62", "-HUP"), ("63", "-INT"), ("64", "-TERM")] {
+        quit_stops_robot(domain_id, |run| run.send_signal(signal));
+    }
 }

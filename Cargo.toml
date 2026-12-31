@@ -10,7 +10,7 @@ description = "ROS visualization on the terminal"
 
 [features]
 default = []
-ros1 = ["dep:rosrust", "dep:rosrust_msg", "dep:rustros_tf"]
+ros1 = ["dep:rosrust", "dep:rosrust_msg"]
 # ROS 2 backend via `r2r` (rosidl-generated messages).
 ros2 = ["dep:r2r"]
 
@@ -40,10 +40,6 @@ optional = true
 version = "0.1.7"
 optional = true
 
-[dependencies.rustros_tf]
-git = "https://github.com/Magazino/rustros_tf"
-optional = true
-
 [dependencies.r2r]
 version = "0.9"
 optional = true
@@ -61,5 +57,6 @@ portable-pty = "0.8.1"
 serial_test = "3.2.0"
 
 [patch.crates-io]
-# `hyper 0.10` still pulls `traitobject`; vendoring keeps that legacy dependency building on current Rust.
-traitobject = { path = "vendor/traitobject" }
+# `xml-rpc 0.1.0`, which rosrust uses, needs `hyper 0.10`, which has known vulnerabilities.
+# The vendored copy uses `ureq` for the HTTP client. See vendor/xml-rpc/README.md.
+xml-rpc = { path = "vendor/xml-rpc" }

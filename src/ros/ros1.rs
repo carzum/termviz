@@ -1,19 +1,26 @@
-use crate::ros::tf::{TfClient, TfError};
+use crate::ros::tf::{TfBuffer, TfClient};
 use crate::ros::types::*;
-use nalgebra::geometry::{Isometry3, Quaternion as NaQuaternion, Translation3, UnitQuaternion};
 use serde::de::DeserializeOwned;
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub struct Ros1Runtime {
-    tf: Arc<rustros_tf::TfListener>,
+    tf: Arc<TfBuffer>,
+    _tf_subscribers: [SubscriptionHandle; 2],
 }
 
 impl Ros1Runtime {
     pub fn init(name: &str) -> Result<Self, Box<dyn Error>> {
         rosrust::init(name);
+        let tf = Arc::new(TfBuffer::new());
+        let _tf_subscribers = [
+            subscribe_tf(tf.clone(), "tf", false)?,
+            subscribe_tf(tf.clone(), "tf_static", true)?,
+        ];
         Ok(Self {
-            tf: Arc::new(rustros_tf::TfListener::new()),
+            tf,
+            _tf_subscribers,
         })
     }
 
@@ -182,66 +189,33 @@ impl Ros1Runtime {
     }
 }
 
-impl TfClient for rustros_tf::TfListener {
-    fn lookup_transform(
-        &self,
-        target_frame: &str,
-        source_frame: &str,
-        time: Time,
-    ) -> Result<TransformStamped, TfError> {
-        let t = rosrust::Time {
-            sec: time.sec as u32,
-            nsec: time.nsec,
-        };
-        self.lookup_transform(target_frame, source_frame, t)
-            .map(|ts| TransformStamped {
-                age: None, // rustros_tf does not tell when a transform arrived
-                parent_frame: ts.header.frame_id,
-                child_frame: ts.child_frame_id,
-                stamp: Time {
-                    sec: ts.header.stamp.sec as i64,
-                    nsec: ts.header.stamp.nsec,
+/// Feeds the buffer from a TF topic. Static transforms never get old.
+fn subscribe_tf(
+    buffer: Arc<TfBuffer>,
+    topic: &str,
+    is_static: bool,
+) -> Result<SubscriptionHandle, Box<dyn Error>> {
+    let callback = move |msg: rosrust_msg::tf2_msgs::TFMessage| {
+        let transforms = msg.transforms.into_iter().map(|ts| {
+            let (t, r) = (ts.transform.translation, ts.transform.rotation);
+            let transform = Transform {
+                translation: Vector3 {
+                    x: t.x,
+                    y: t.y,
+                    z: t.z,
                 },
-                transform: Transform {
-                    translation: Vector3 {
-                        x: ts.transform.translation.x,
-                        y: ts.transform.translation.y,
-                        z: ts.transform.translation.z,
-                    },
-                    rotation: Quaternion {
-                        x: ts.transform.rotation.x,
-                        y: ts.transform.rotation.y,
-                        z: ts.transform.rotation.z,
-                        w: ts.transform.rotation.w,
-                    },
+                rotation: Quaternion {
+                    x: r.x,
+                    y: r.y,
+                    z: r.z,
+                    w: r.w,
                 },
-            })
-            .map_err(|e| TfError(format!("{e:?}")))
-    }
-}
-
-#[allow(dead_code)]
-pub fn isometry_from_transform(tf: &Transform) -> Isometry3<f64> {
-    let tra = Translation3::new(tf.translation.x, tf.translation.y, tf.translation.z);
-    let rot = UnitQuaternion::new_normalize(NaQuaternion::new(
-        tf.rotation.w,
-        tf.rotation.x,
-        tf.rotation.y,
-        tf.rotation.z,
-    ));
-    Isometry3::from_parts(tra, rot)
-}
-
-#[allow(dead_code)]
-pub fn isometry_from_pose(pose: &Pose) -> Isometry3<f64> {
-    let tra = Translation3::new(pose.position.x, pose.position.y, pose.position.z);
-    let rot = UnitQuaternion::new_normalize(NaQuaternion::new(
-        pose.orientation.w,
-        pose.orientation.x,
-        pose.orientation.y,
-        pose.orientation.z,
-    ));
-    Isometry3::from_parts(tra, rot)
+            };
+            (ts.header.frame_id, ts.child_frame_id, transform)
+        });
+        buffer.insert(transforms, (!is_static).then(Instant::now));
+    };
+    Ok(rosrust::subscribe(topic, 100, callback)?)
 }
 
 pub type SubscriptionHandle = rosrust::Subscriber;

@@ -60,7 +60,7 @@ The program looks for a configuration file named `termviz.yml` in `~/.config/ter
 
 The program requires a running ROS master and an available TF between the robot frame (`base_link` by default) and a static frame (`map` by default). If the ROS parameter `/footprint` is present, its polygon will be used to show the robot footprint.
 
-The top bar shows a warning if the robot pose is missing on TF. With ROS2, it also shows a warning if the pose is older than 2 seconds.
+The top bar shows a warning if the robot pose is missing on TF or older than 2 seconds.
 
 Pressing `h` shows the help screen, which will describe the current mode and the keymap relative to the current mode. The mode can be switched using the number keys and the help screen will update accordingly.
 

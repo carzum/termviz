@@ -98,7 +98,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let tf = ros::tf_client();
 
-    // rustros_tf has no option for a timeout, so we have to do it manually.
     let mut passed_time = std::time::Duration::ZERO;
     let max_time = std::time::Duration::from_secs(*matches.get_one::<u64>("tf-wait-time").unwrap());
     let sleep_time = std::time::Duration::from_millis(100);

@@ -1,11 +1,9 @@
-use crate::ros::tf::{TfClient, TfError};
+use crate::ros::tf::{TfBuffer, TfClient};
 use crate::ros::types::*;
 use futures::StreamExt;
-use nalgebra::geometry::{Isometry3, Quaternion as NaQuaternion, Translation3, UnitQuaternion};
 use serde::de::DeserializeOwned;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -23,7 +21,7 @@ impl Ros2Runtime {
         let node = Arc::new(Mutex::new(node));
 
         let tf = Arc::new(TfBuffer::new());
-        tf.clone().start(node.clone())?;
+        start_tf(tf.clone(), &node)?;
 
         let spinner_running = Arc::new(AtomicBool::new(true));
         let spinner = Some(start_spinner(node.clone(), spinner_running.clone()));
@@ -282,17 +280,6 @@ fn transform_from_ros2(t: r2r::geometry_msgs::msg::Transform) -> Transform {
     }
 }
 
-fn isometry_from_transform(tf: &Transform) -> Isometry3<f64> {
-    let tra = Translation3::new(tf.translation.x, tf.translation.y, tf.translation.z);
-    let rot = UnitQuaternion::new_normalize(NaQuaternion::new(
-        tf.rotation.w,
-        tf.rotation.x,
-        tf.rotation.y,
-        tf.rotation.z,
-    ));
-    Isometry3::from_parts(tra, rot)
-}
-
 fn default_qos() -> r2r::QosProfile {
     // Use the default (volatile) QoS for most dynamic topics. Transient-local
     // durability is applied explicitly where needed (e.g. maps, /tf_static).
@@ -318,146 +305,48 @@ fn start_spinner(node: Arc<Mutex<r2r::Node>>, running: Arc<AtomicBool>) -> threa
     })
 }
 
-struct TfEdge {
-    parent: String,
-    child_to_parent: Isometry3<f64>,
-    /// None for a static transform, which never gets old.
+/// Feeds the buffer from `/tf` and `/tf_static`.
+fn start_tf(
+    buffer: Arc<TfBuffer>,
+    node: &Mutex<r2r::Node>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut node = node.lock().unwrap();
+    let mut tf_sub =
+        node.subscribe::<r2r::tf2_msgs::msg::TFMessage>("/tf", r2r::QosProfile::default())?;
+    let mut tf_static_sub = node.subscribe::<r2r::tf2_msgs::msg::TFMessage>(
+        "/tf_static",
+        r2r::QosProfile::transient_local(r2r::QosProfile::default()),
+    )?;
+
+    let buffer_tf = buffer.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = tf_sub.next().await {
+            ingest_tf_message(&buffer_tf, msg, Some(Instant::now()));
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(msg) = tf_static_sub.next().await {
+            ingest_tf_message(&buffer, msg, None);
+        }
+    });
+    Ok(())
+}
+
+fn ingest_tf_message(
+    buffer: &TfBuffer,
+    msg: r2r::tf2_msgs::msg::TFMessage,
     received_at: Option<Instant>,
-}
-
-pub struct TfBuffer {
-    /// The key is the child frame. A frame has only one parent, so the last one wins.
-    edges: RwLock<HashMap<String, TfEdge>>,
-}
-
-/// A frame seen from another one, with the arrival time of the oldest transform between them.
-type TfLink = (String, Isometry3<f64>, Option<Instant>);
-
-fn oldest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
-}
-
-impl TfBuffer {
-    pub fn new() -> Self {
-        Self {
-            edges: RwLock::new(HashMap::new()),
-        }
-    }
-
-    pub fn start(
-        self: Arc<Self>,
-        node: Arc<Mutex<r2r::Node>>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut node = node.lock().unwrap();
-        let mut tf_sub =
-            node.subscribe::<r2r::tf2_msgs::msg::TFMessage>("/tf", r2r::QosProfile::default())?;
-        let mut tf_static_sub = node.subscribe::<r2r::tf2_msgs::msg::TFMessage>(
-            "/tf_static",
-            r2r::QosProfile::transient_local(r2r::QosProfile::default()),
-        )?;
-
-        let buffer_tf = self.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = tf_sub.next().await {
-                buffer_tf.ingest_tf_message(msg, Some(Instant::now()));
-            }
-        });
-
-        let buffer_tf_static = self.clone();
-        tokio::spawn(async move {
-            while let Some(msg) = tf_static_sub.next().await {
-                buffer_tf_static.ingest_tf_message(msg, None);
-            }
-        });
-
-        Ok(())
-    }
-
-    fn ingest_tf_message(&self, msg: r2r::tf2_msgs::msg::TFMessage, received_at: Option<Instant>) {
-        let mut edges = self.edges.write().unwrap();
-        for ts in msg.transforms {
-            let edge = TfEdge {
-                parent: ts.header.frame_id,
-                child_to_parent: isometry_from_transform(&transform_from_ros2(ts.transform)),
-                received_at,
-            };
-            edges.insert(ts.child_frame_id, edge);
-        }
-    }
-
-    /// Returns the frame and all its ancestors, with the transforms from the frame to them.
-    fn ancestors(edges: &HashMap<String, TfEdge>, frame: &str) -> Vec<TfLink> {
-        let mut chain: Vec<TfLink> = vec![(frame.to_string(), Isometry3::identity(), None)];
-        while let Some(edge) = edges.get(&chain[chain.len() - 1].0) {
-            if chain.iter().any(|(name, _, _)| name == &edge.parent) {
-                break; // A loop is not a valid TF tree.
-            }
-            let (_, iso, received_at) = &chain[chain.len() - 1];
-            let link = (
-                edge.parent.clone(),
-                edge.child_to_parent * iso,
-                oldest(*received_at, edge.received_at),
-            );
-            chain.push(link);
-        }
-        chain
-    }
-
-    fn lookup_iso(&self, target: &str, source: &str) -> Option<(Isometry3<f64>, Option<Instant>)> {
-        let edges = self.edges.read().unwrap();
-        let from_target = Self::ancestors(&edges, target);
-        // The first common ancestor connects the two frames.
-        Self::ancestors(&edges, source)
-            .iter()
-            .find_map(|(name, source_to_common, source_time)| {
-                let (_, target_to_common, target_time) =
-                    from_target.iter().find(|(other, _, _)| other == name)?;
-                Some((
-                    target_to_common.inverse() * source_to_common,
-                    oldest(*source_time, *target_time),
-                ))
-            })
-    }
-}
-
-impl TfClient for TfBuffer {
-    fn lookup_transform(
-        &self,
-        target_frame: &str,
-        source_frame: &str,
-        _time: Time,
-    ) -> Result<TransformStamped, TfError> {
-        let (iso, received_at) = self
-            .lookup_iso(target_frame, source_frame)
-            .ok_or_else(|| TfError(format!("No transform {source_frame} -> {target_frame}")))?;
-
-        // Convert isometry back to Transform
-        let t = iso.translation.vector;
-        let q = iso.rotation.quaternion();
-
-        Ok(TransformStamped {
-            parent_frame: target_frame.to_string(),
-            child_frame: source_frame.to_string(),
-            stamp: Time::zero(),
-            age: received_at.map(|time| time.elapsed()),
-            transform: Transform {
-                translation: Vector3 {
-                    x: t.x,
-                    y: t.y,
-                    z: t.z,
-                },
-                rotation: Quaternion {
-                    x: q.i,
-                    y: q.j,
-                    z: q.k,
-                    w: q.w,
-                },
-            },
-        })
-    }
+) {
+    buffer.insert(
+        msg.transforms.into_iter().map(|ts| {
+            (
+                ts.header.frame_id,
+                ts.child_frame_id,
+                transform_from_ros2(ts.transform),
+            )
+        }),
+        received_at,
+    );
 }
 
 pub fn subscribe_laserscan(
@@ -857,44 +746,6 @@ pub fn send_pose_with_cov_stamped(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn add(tf: &TfBuffer, parent: &str, child: &str, x: f64, received_at: Option<Instant>) {
-        let mut ts = r2r::geometry_msgs::msg::TransformStamped::default();
-        ts.header.frame_id = parent.to_string();
-        ts.child_frame_id = child.to_string();
-        ts.transform.translation.x = x;
-        ts.transform.rotation.w = 1.0;
-        let transforms = vec![ts];
-        tf.ingest_tf_message(r2r::tf2_msgs::msg::TFMessage { transforms }, received_at);
-    }
-
-    #[test]
-    fn lookup_follows_the_tree_and_reports_the_oldest_transform() {
-        let tf = TfBuffer::new();
-        let old = Instant::now();
-        let new = old + StdDuration::from_secs(1);
-        add(&tf, "map", "odom", 10.0, Some(old));
-        add(&tf, "odom", "base", 1.0, Some(new));
-        add(&tf, "base", "laser", 0.5, None);
-        add(&tf, "base", "camera", 0.25, None);
-        let x = |target: &str, source: &str| {
-            tf.lookup_iso(target, source)
-                .map(|(iso, time)| (iso.translation.x, time))
-        };
-        assert_eq!(x("map", "map"), Some((0.0, None)));
-        assert_eq!(x("map", "laser"), Some((11.5, Some(old))));
-        assert_eq!(x("laser", "map"), Some((-11.5, Some(old))));
-        assert_eq!(x("odom", "base"), Some((1.0, Some(new))));
-        assert_eq!(x("camera", "laser"), Some((0.25, None)));
-        assert_eq!(x("map", "unknown"), None);
-
-        add(&tf, "map", "base", 7.0, Some(new)); // new parent
-        assert_eq!(x("map", "laser"), Some((7.5, Some(new))));
-        assert_eq!(x("odom", "laser"), Some((-2.5, Some(old))));
-
-        add(&tf, "laser", "map", 0.0, None); // loop
-        assert_eq!(x("map", "unknown"), None);
-    }
 
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let start = Instant::now();
